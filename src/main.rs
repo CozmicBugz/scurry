@@ -1,6 +1,6 @@
 // Scurry — BugCore file manager (0.4.3: three panes, keyboard-first).
 //
-// Layout (Jacob's spec, mockup approved 2026-12-17): parent folder on the
+// Layout (The Bug Core Project's spec, mockup approved 2026-12-17): parent folder on the
 // left, the current folder in the middle, a live preview of what the
 // cursor is on at the right. One 40 px header (name, path, close), one
 // 30 px status line with key hints. No sidebar, no toolbar, no buttons.
@@ -20,6 +20,13 @@
 // and in the status line; the strip stays for a few seconds instead of
 // vanishing. One transfer at a time: a paste during a transfer says
 // "Still working on the last transfer."
+// 0.4.8: an updater. Scurry quietly asks the GitHub releases for a newer
+// Scurry shortly after it starts (and any time from the right-click
+// menu's "Check for Updates"); a find gets its own slim strip above the
+// status line. Running as an AppImage, Update downloads the new one,
+// checks it against the release's sha256, swaps the file and offers a
+// restart. Any other install is pointed at the release page — Scurry
+// never overwrites a package manager's files.
 //
 // Look: every size below is from the approved mockup. Colours are named
 // colours (scurry_*) with the mockup's values as defaults, so the app is
@@ -36,6 +43,7 @@
 //                           kb_command (SCURRY_KBTEST_* lines), then quit
 //   SCURRY_SIZE=WxH         open at this size (for screenshots)
 //   SCURRY_STATE_FILE=path  write the visible state there on every change
+//   SCURRY_NO_UPDATE_CHECK=1  never ask GitHub for a newer Scurry
 
 use gtk4 as gtk;
 use gtk::prelude::*;
@@ -152,6 +160,11 @@ progressbar.s3-transfer-bar progress { min-height: 6px; border-radius: 3px; back
 button.s3-transfer-cancel { min-height: 20px; padding: 0 10px; border-radius: 10px; border: 1px solid alpha(@scurry_accent, 0.4); background: rgba(255,255,255,0.06); background-image: none; box-shadow: none; outline: none; color: @scurry_pale; font-size: 11.5px; }\n\
 button.s3-transfer-cancel:hover { background: rgba(255,255,255,0.13); }\n\
 button.s3-transfer-cancel:disabled { color: @scurry_dim; border-color: @scurry_line; }\n\
+.s3-update { min-height: 33px; padding: 4px 14px; border-top: 1px solid @scurry_line; background: alpha(@scurry_accent, 0.06); }\n\
+.s3-update-label { font-weight: 600; color: @scurry_pale; font-size: 12px; }\n\
+button.s3-update-btn { min-height: 20px; padding: 0 10px; border-radius: 10px; border: 1px solid alpha(@scurry_accent, 0.4); background: rgba(255,255,255,0.06); background-image: none; box-shadow: none; outline: none; color: @scurry_pale; font-size: 11.5px; }\n\
+button.s3-update-btn:hover { background: rgba(255,255,255,0.13); }\n\
+button.s3-update-btn:disabled { color: @scurry_dim; border-color: @scurry_line; }\n\
 .s3-status { min-height: 29px; padding: 0 14px; border-top: 1px solid @scurry_line; color: @scurry_muted; font-size: 12px; }\n\
 .s3-status .sep { color: @scurry_dim; }\n\
 .s3-status .strong { font-weight: 600; color: @scurry_pale; }\n\
@@ -475,6 +488,12 @@ struct State {
     transfer_bar: gtk::ProgressBar,
     transfer_stats: gtk::Label,
     transfer_cancel: gtk::Button,
+    update_box: gtk::Box,
+    update_label: gtk::Label,
+    update_btn: gtk::Button,
+    update_later: gtk::Button,
+    update_info: RefCell<Option<UpdateInfo>>,
+    update_ready: Cell<bool>,
     st_bar: gtk::Box,
     st_left: gtk::Box,
     st_keys: gtk::Box,
@@ -2414,6 +2433,391 @@ fn transfer(state: &Rc<State>, paths: &[PathBuf], dest_dir: &Path, cut: bool) ->
         start_transfer_items(&st, &job_c, items);
     });
     true
+}
+
+// ------------------------------------------------------------- updater
+// 0.4.8: Scurry asks GitHub's release list for a newer Scurry — once,
+// quietly, a few seconds after start (SCURRY_NO_UPDATE_CHECK=1 turns
+// that off), and any time from the menu's "Check for Updates". A find
+// gets the slim strip above the status line; nothing downloads until
+// the Update button is pressed. An AppImage install updates itself:
+// download beside the running file, check against the release's own
+// sha256, swap in one rename, offer a restart. Any other install is
+// pointed at the release page — Scurry never overwrites files a
+// package manager owns. curl does the fetching, the way bsdtar does
+// archives: a child process with an argument list, never a shell.
+
+/// A newer Scurry found on the releases page.
+#[derive(Clone)]
+struct UpdateInfo {
+    /// Version without the tag's leading "v": "0.4.9".
+    version: String,
+    /// The release page to send non-AppImage installs to.
+    page_url: String,
+    /// (AppImage download URL, its .sha256 download URL), if published.
+    appimage: Option<(String, String)>,
+}
+
+const RELEASES_API: &str = "https://api.github.com/repos/CozmicBugz/scurry/releases/latest";
+const RELEASES_PAGE: &str = "https://github.com/CozmicBugz/scurry/releases";
+
+fn update_check_off() -> bool {
+    std::env::var_os("SCURRY_NO_UPDATE_CHECK").is_some()
+}
+
+/// The AppImage Scurry is running from, if it is running from one.
+fn running_appimage() -> Option<PathBuf> {
+    std::env::var_os("APPIMAGE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// True when an install can replace its own file: running from an
+/// AppImage, and the release actually publishes one (with its sha256).
+fn update_can_self(info: &UpdateInfo) -> bool {
+    running_appimage().is_some() && info.appimage.is_some()
+}
+
+/// "0.4.10" -> [0, 4, 10]; a segment with no leading digits counts as 0.
+fn version_parts(v: &str) -> Vec<u64> {
+    v.split('.')
+        .map(|s| {
+            let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().unwrap_or(0)
+        })
+        .collect()
+}
+
+/// True when `new` is a strictly newer version than `cur`.
+fn version_is_newer(new: &str, cur: &str) -> bool {
+    let (n, c) = (version_parts(new), version_parts(cur));
+    for i in 0..n.len().max(c.len()) {
+        let (a, b) = (n.get(i).copied().unwrap_or(0), c.get(i).copied().unwrap_or(0));
+        if a != b {
+            return a > b;
+        }
+    }
+    false
+}
+
+/// The string value whose opening quote is the first `"` at or after
+/// byte `from` in a JSON body, with light unescaping (asset names and
+/// URLs carry nothing worse). Returns the value and the byte just past
+/// the closing quote.
+fn json_str_from(body: &str, from: usize) -> Option<(String, usize)> {
+    let rel = body[from..].find('"')?;
+    let start = from + rel + 1;
+    let mut out = String::new();
+    let mut it = body[start..].char_indices();
+    while let Some((i, ch)) = it.next() {
+        match ch {
+            '"' => return Some((out, start + i + 1)),
+            '\\' => match it.next() {
+                Some((_, 'u')) => {
+                    let hex: String = it.by_ref().take(4).map(|(_, c)| c).collect();
+                    if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                    {
+                        out.push(c);
+                    }
+                }
+                Some((_, other)) => out.push(other),
+                None => return None,
+            },
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+/// The first `"key": "..."` value in a JSON body.
+fn json_string(body: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":");
+    let at = body.find(&pat)?;
+    json_str_from(body, at + pat.len()).map(|(v, _)| v)
+}
+
+/// (name, download URL) for every asset in a release body. In an asset
+/// object "name" always precedes "browser_download_url", so each URL
+/// pairs with the nearest name before it.
+fn json_assets(body: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = body[from..].find("\"browser_download_url\":") {
+        let at = from + rel;
+        let name = body[..at]
+            .rfind("\"name\":")
+            .and_then(|n| json_str_from(body, n + "\"name\":".len()))
+            .map(|(v, _)| v);
+        match (name, json_str_from(body, at + "\"browser_download_url\":".len())) {
+            (Some(n), Some((u, next))) => {
+                out.push((n, u));
+                from = next;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Fetch a URL as text through curl (the bsdtar pattern: an argument
+/// list, never a shell string). Ok(body) on exit 0, else plain words.
+fn curl_text(url: &str, max_secs: u64) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("curl")
+        .arg("-fsSL")
+        .arg("--max-time")
+        .arg(max_secs.to_string())
+        .arg("-A")
+        .arg(concat!("Scurry/", env!("CARGO_PKG_VERSION")))
+        .arg(url)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match out {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err("curl is not installed, so Scurry cannot check for updates".to_string())
+        }
+        Err(e) => Err(plain_reason(&e.to_string())),
+        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
+        Ok(_) => Err("the update check did not go through".to_string()),
+    }
+}
+
+/// Ask GitHub for the latest release (blocking; run off the UI thread).
+/// Ok(None) = Scurry is current.
+fn fetch_update() -> Result<Option<UpdateInfo>, String> {
+    let body = curl_text(RELEASES_API, 10)?;
+    let tag = json_string(&body, "tag_name")
+        .ok_or_else(|| "the release list came back unreadable".to_string())?;
+    let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
+    if !version_is_newer(&version, env!("CARGO_PKG_VERSION")) {
+        return Ok(None);
+    }
+    let page_url = format!("{RELEASES_PAGE}/tag/{tag}");
+    let assets = json_assets(&body);
+    let img_name = format!("Scurry-{version}-x86_64.AppImage");
+    let img = assets
+        .iter()
+        .find(|(n, _)| n == &img_name)
+        .map(|(_, u)| u.clone());
+    let sha = assets
+        .iter()
+        .find(|(n, _)| n == &format!("{img_name}.sha256"))
+        .map(|(_, u)| u.clone());
+    let appimage = match (img, sha) {
+        (Some(i), Some(s)) => Some((i, s)),
+        _ => None,
+    };
+    Ok(Some(UpdateInfo {
+        version,
+        page_url,
+        appimage,
+    }))
+}
+
+/// Download the AppImage in `info` beside `target`, verify it against
+/// the release's sha256, and swap it in with one rename (blocking; run
+/// off the UI thread). The temp file is removed on any failure, so a
+/// failed update changes nothing.
+fn download_update(info: &UpdateInfo, target: &Path) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let (img_url, sha_url) = info
+        .appimage
+        .as_ref()
+        .ok_or_else(|| "this release has no AppImage to download".to_string())?;
+    let dir = target
+        .parent()
+        .ok_or_else(|| "Scurry's own file has no folder".to_string())?;
+    let tmp = dir.join(format!(".scurry-update-{}", std::process::id()));
+    let done = (|| {
+        let st = Command::new("curl")
+            .arg("-fSL")
+            .arg("--max-time")
+            .arg("900")
+            .arg("-o")
+            .arg(&tmp)
+            .arg(img_url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        match st {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(
+                    "curl is not installed, so Scurry cannot download the update".to_string(),
+                );
+            }
+            Err(e) => return Err(plain_reason(&e.to_string())),
+            Ok(s) if !s.success() => {
+                return Err("the download did not finish — nothing was changed".to_string());
+            }
+            Ok(_) => {}
+        }
+        let want = curl_text(sha_url, 30)?;
+        let want = want
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(
+                "the release's checksum file came back unreadable — nothing was changed"
+                    .to_string(),
+            );
+        }
+        let out = Command::new("sha256sum")
+            .arg(&tmp)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        let got = match out {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+            _ => {
+                return Err(
+                    "the downloaded file could not be checked — nothing was changed".to_string(),
+                )
+            }
+        };
+        if got != want {
+            return Err(
+                "the download did not match the release's checksum — nothing was changed"
+                    .to_string(),
+            );
+        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| plain_reason(&e.to_string()))?;
+        std::fs::rename(&tmp, target).map_err(|e| plain_reason(&e.to_string()))?;
+        Ok(())
+    })();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// Show the update strip for `info`.
+fn show_update(state: &Rc<State>, info: UpdateInfo) {
+    state.update_label.set_text(&format!(
+        "Scurry {} is available — this is {}.",
+        info.version,
+        env!("CARGO_PKG_VERSION")
+    ));
+    state
+        .update_btn
+        .set_label(if update_can_self(&info) { "Update" } else { "Get it" });
+    state.update_btn.set_visible(true);
+    state.update_btn.set_sensitive(true);
+    state.update_later.set_sensitive(true);
+    state.update_ready.set(false);
+    *state.update_info.borrow_mut() = Some(info);
+    state.update_box.set_visible(true);
+}
+
+/// Ask GitHub for a newer Scurry and show the strip on a find. A manual
+/// check also reports the outcome on the status line; the automatic
+/// one stays silent unless there is news.
+fn check_for_updates(state: &Rc<State>, manual: bool) {
+    if update_check_off() {
+        if manual {
+            note(state, "Update checks are turned off (SCURRY_NO_UPDATE_CHECK).");
+        }
+        return;
+    }
+    if manual {
+        note(state, "Checking for updates\u{2026}");
+    }
+    let st = state.clone();
+    glib::spawn_future_local(async move {
+        let work = gio::spawn_blocking(fetch_update);
+        match work.await {
+            Ok(Ok(Some(info))) => show_update(&st, info),
+            Ok(Ok(None)) => {
+                if manual {
+                    note(&st, "Scurry is up to date.");
+                }
+            }
+            Ok(Err(_)) | Err(_) => {
+                if manual {
+                    note(&st, "The update check did not go through — try again later.");
+                }
+            }
+        }
+    });
+}
+
+/// The strip's main button: download (AppImage), restart (once the new
+/// AppImage is in place), or open the release page (any other install —
+/// a package manager owns those files, so Scurry leaves them alone).
+fn update_clicked(state: &Rc<State>) {
+    if state.update_ready.get() {
+        // The new AppImage is already swapped in: start it here and close.
+        if let Some(img) = running_appimage() {
+            use std::process::{Command, Stdio};
+            let mut cmd = Command::new(&img);
+            if let Some(here) = state.current.borrow().path() {
+                cmd.arg(here);
+            }
+            let _ = cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        state.window.close();
+        return;
+    }
+    let Some(info) = state.update_info.borrow().clone() else {
+        state.update_box.set_visible(false);
+        return;
+    };
+    if !update_can_self(&info) {
+        if gio::AppInfo::launch_default_for_uri(&info.page_url, None::<&gio::AppLaunchContext>)
+            .is_err()
+        {
+            note(state, format!("Get the new Scurry at {}", info.page_url));
+        }
+        return;
+    }
+    // AppImage: download on a worker thread, then offer the restart.
+    state
+        .update_label
+        .set_text(&format!("Downloading Scurry {}\u{2026}", info.version));
+    state.update_btn.set_sensitive(false);
+    state.update_later.set_sensitive(false);
+    let st = state.clone();
+    glib::spawn_future_local(async move {
+        let target = running_appimage().unwrap_or_default();
+        let job = info.clone();
+        let work = gio::spawn_blocking(move || download_update(&job, &target));
+        match work.await {
+            Ok(Ok(())) => {
+                st.update_ready.set(true);
+                st.update_label.set_text(&format!(
+                    "Scurry {} is downloaded and ready.",
+                    info.version
+                ));
+                st.update_btn.set_label("Restart");
+                st.update_btn.set_sensitive(true);
+                st.update_later.set_sensitive(true);
+            }
+            Ok(Err(why)) => {
+                st.update_label.set_text(&why);
+                st.update_btn.set_visible(false);
+                st.update_later.set_sensitive(true);
+            }
+            Err(_) => {
+                st.update_label
+                    .set_text("The update stopped — nothing was changed.");
+                st.update_btn.set_visible(false);
+                st.update_later.set_sensitive(true);
+            }
+        }
+    });
 }
 
 // ------------------------------------------------------------ archives
@@ -4918,10 +5322,28 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
     transfer_box.append(&transfer_cancel);
     transfer_box.set_visible(false);
 
+    // ---- update strip (0.4.8): hidden unless an update is found ----
+    let update_label = gtk::Label::new(None);
+    update_label.add_css_class("s3-update-label");
+    update_label.set_ellipsize(pango::EllipsizeMode::Middle);
+    update_label.set_hexpand(true);
+    update_label.set_xalign(0.0);
+    let update_btn = gtk::Button::with_label("Update");
+    update_btn.add_css_class("s3-update-btn");
+    let update_later = gtk::Button::with_label("Later");
+    update_later.add_css_class("s3-update-btn");
+    let update_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    update_box.add_css_class("s3-update");
+    update_box.append(&update_label);
+    update_box.append(&update_btn);
+    update_box.append(&update_later);
+    update_box.set_visible(false);
+
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.append(&header);
     content.append(&body);
     content.append(&transfer_box);
+    content.append(&update_box);
     content.append(&st_bar);
 
     // ---- key strip: slides up over the bottom of the window ----
@@ -4969,9 +5391,10 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
     let a_new_file = gio::SimpleAction::new("new-file", None);
     let a_extract = gio::SimpleAction::new("extract", None);
     let a_compress = gio::SimpleAction::new("compress", None);
+    let a_check_updates = gio::SimpleAction::new("check-updates", None);
     for a in [
         &a_open, &a_rename, &a_copy, &a_cut, &a_paste, &a_trash, &a_undo, &a_new_folder,
-        &a_new_file, &a_extract, &a_compress,
+        &a_new_file, &a_extract, &a_compress, &a_check_updates,
     ] {
         actions.add_action(a);
     }
@@ -4990,6 +5413,7 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
     menu_model.append(Some("New File\u{2026}"), Some("win.new-file"));
     menu_model.append(Some("Move to Trash"), Some("win.trash"));
     menu_model.append(Some("Undo"), Some("win.undo"));
+    menu_model.append(Some("Check for Updates"), Some("win.check-updates"));
     let menu = gtk::PopoverMenu::from_model(Some(&menu_model));
     menu.add_css_class("scurry-menu");
     menu.set_parent(&pane2);
@@ -5042,6 +5466,12 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
         transfer_bar,
         transfer_stats,
         transfer_cancel,
+        update_box,
+        update_label,
+        update_btn,
+        update_later,
+        update_info: RefCell::new(None),
+        update_ready: Cell::new(false),
         st_bar,
         st_left,
         st_keys,
@@ -5102,6 +5532,7 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
     wire!(a_new_file, |st: &Rc<State>| op_new(st, false));
     wire!(a_extract, |st: &Rc<State>| op_extract(st));
     wire!(a_compress, |st: &Rc<State>| op_compress(st));
+    wire!(a_check_updates, |st: &Rc<State>| check_for_updates(st, true));
 
     // ---- mouse: right-click on the empty part of the middle pane ----
     {
@@ -5203,6 +5634,16 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
     {
         let st = state.clone();
         state.transfer_cancel.connect_clicked(move |_| cancel_transfer(&st));
+    }
+
+    // ---- update strip buttons ----
+    {
+        let st = state.clone();
+        state.update_btn.connect_clicked(move |_| update_clicked(&st));
+        let st = state.clone();
+        state
+            .update_later
+            .connect_clicked(move |_| st.update_box.set_visible(false));
     }
 
     // ---- keyboard. Capture phase, so keys reach Scurry first. ----
@@ -5318,6 +5759,19 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
     }
 
     navigate_to(&state, start_file, true, None);
+
+    // 0.4.8: one quiet update check, a few seconds in (never in the
+    // test modes, which quit on their own schedule).
+    if !update_check_off()
+        && std::env::var_os("SCURRY_SELFTEST").is_none()
+        && std::env::var_os("SCURRY_KBTEST").is_none()
+        && std::env::var_os("SCURRY_KBTEST_BIGSOLO").is_none()
+    {
+        let st = state.clone();
+        glib::timeout_add_local_once(Duration::from_secs(3), move || {
+            check_for_updates(&st, false);
+        });
+    }
 
     // Window got wider or narrower: status hints and key strip follow.
     {
@@ -5764,5 +6218,49 @@ mod theme_tests {
             }
             assert_eq!(t.pick(), None, "{saved:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn version_compare() {
+        assert!(version_is_newer("0.4.9", "0.4.8"));
+        assert!(version_is_newer("0.4.10", "0.4.9"));
+        assert!(version_is_newer("0.5.0", "0.4.99"));
+        assert!(version_is_newer("1.0.0", "0.99.99"));
+        assert!(!version_is_newer("0.4.8", "0.4.8"));
+        assert!(!version_is_newer("0.4.7", "0.4.8"));
+        assert!(!version_is_newer("0.4.8", "0.4.9"));
+        assert!(version_is_newer("0.4.9", "0.4.8.1"));
+        assert!(!version_is_newer("0.4.8.1", "0.4.9"));
+    }
+
+    /// A trimmed GitHub "latest release" body, shaped like the real API.
+    const RELEASE_BODY: &str = r#"{
+      "tag_name": "v0.4.9",
+      "name": "Scurry 0.4.9",
+      "assets": [
+        { "name": "Scurry-0.4.9-x86_64.AppImage",
+          "browser_download_url": "https://github.com/CozmicBugz/scurry/releases/download/v0.4.9/Scurry-0.4.9-x86_64.AppImage" },
+        { "name": "Scurry-0.4.9-x86_64.AppImage.sha256",
+          "browser_download_url": "https://github.com/CozmicBugz/scurry/releases/download/v0.4.9/Scurry-0.4.9-x86_64.AppImage.sha256" },
+        { "name": "Scurry-0.4.9.flatpak",
+          "browser_download_url": "https://github.com/CozmicBugz/scurry/releases/download/v0.4.9/Scurry-0.4.9.flatpak" }
+      ]
+    }"#;
+
+    #[test]
+    fn release_parse() {
+        assert_eq!(json_string(RELEASE_BODY, "tag_name").as_deref(), Some("v0.4.9"));
+        let assets = json_assets(RELEASE_BODY);
+        assert_eq!(assets.len(), 3);
+        assert_eq!(assets[0].0, "Scurry-0.4.9-x86_64.AppImage");
+        assert!(assets[0].1.ends_with("/Scurry-0.4.9-x86_64.AppImage"));
+        assert_eq!(assets[1].0, "Scurry-0.4.9-x86_64.AppImage.sha256");
+        assert!(assets[1].1.ends_with(".AppImage.sha256"));
+        assert_eq!(assets[2].0, "Scurry-0.4.9.flatpak");
     }
 }

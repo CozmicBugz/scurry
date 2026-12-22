@@ -6,7 +6,7 @@ covers the code. It does not grant rights in the project's names or
 artwork:
 
 - **Scurry™**, **BugCore™**, the BugCore wordmark, and the Volt bug
-  artwork are trademarks of The Bug Core Project (Jacob).
+  artwork are trademarks of The Bug Core Project.
 
 What that means in practice:
 

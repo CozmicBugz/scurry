@@ -1,0 +1,43 @@
+app-id: org.bugcore.Scurry
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+command: scurry
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  # A file manager's job is the whole home folder; the trash lives
+  # under it too (~/.local/share/Trash).
+  - --filesystem=home
+modules:
+  # bsdtar (from libarchive) is Scurry's archive engine; without it the
+  # archive features show "bsdtar is not installed" and everything else
+  # still works.
+  - name: libarchive
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DENABLE_TAR=ON
+      - -DENABLE_CPIO=OFF
+      - -DENABLE_CAT=OFF
+      - -DENABLE_TESTS=OFF
+      - -DENABLE_WERROR=OFF
+    sources:
+      - type: archive
+        url: https://www.libarchive.org/downloads/libarchive-3.8.1.tar.xz
+        sha256: 19f917d42d530f98815ac824d90c7eaf648e9d9a50e4f309c812457ffa5496b5
+  - name: scurry
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline
+      - install -Dm755 target/release/scurry /app/bin/scurry
+      - install -Dm644 scurry.desktop /app/share/applications/org.bugcore.Scurry.desktop
+      - sed -i 's/^Icon=scurry$/Icon=org.bugcore.Scurry/' /app/share/applications/org.bugcore.Scurry.desktop
+      - install -Dm644 icons/scurry-256.png /app/share/icons/hicolor/256x256/apps/org.bugcore.Scurry.png
+      - install -Dm644 icons/scurry-128.png /app/share/icons/hicolor/128x128/apps/org.bugcore.Scurry.png
+      - install -Dm644 icons/scurry-48.png /app/share/icons/hicolor/48x48/apps/org.bugcore.Scurry.png
+    sources:
+      - type: dir
+        path: .
+      - cargo-sources.json
