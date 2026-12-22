@@ -47,7 +47,6 @@ The binary lands at `target/release/scurry`.
 ```sh
 install -Dm755 target/release/scurry /usr/local/bin/scurry
 install -Dm644 scurry.desktop /usr/local/share/applications/scurry.desktop
-install -Dm644 icons/scurry.svg /usr/local/share/icons/hicolor/scalable/apps/scurry.svg
 install -Dm644 icons/scurry-256.png /usr/local/share/icons/hicolor/256x256/apps/scurry.png
 ```
 
