@@ -3339,13 +3339,12 @@ fn prompt_entry(
     win.add_css_class("scurry-dialog");
     let entry = gtk::Entry::new();
     entry.set_text(initial);
-    entry.select_region(0, -1);
     // For a rename, preselect only the stem so the extension survives.
-    if let Some(dot) = initial.rfind('.') {
-        if dot > 0 {
-            entry.select_region(0, dot as i32);
-        }
-    }
+    let sel_end: i32 = match initial.rfind('.') {
+        Some(dot) if dot > 0 => dot as i32,
+        _ => -1,
+    };
+    entry.select_region(0, sel_end);
     let ok_btn = gtk::Button::with_label("OK");
     ok_btn.add_css_class("suggested-action");
     let cancel_btn = gtk::Button::with_label("Cancel");
@@ -3394,6 +3393,12 @@ fn prompt_entry(
     }
     win.present();
     entry.grab_focus();
+    // Taking focus selects the whole text, which would undo the
+    // stem-only preselect above — re-apply it once the entry actually
+    // has focus, so typing in a rename replaces just the stem and the
+    // extension survives.
+    let entry_f = entry.clone();
+    glib::idle_add_local_once(move || entry_f.select_region(0, sel_end));
 }
 
 /// Rename `old_path` to `new_name` in the same directory (undoable).
@@ -4571,6 +4576,19 @@ const HELP: &[(&str, &[(&[&str], &str)])] = &[
             (&["k:l", "s:", "k:Enter", "s:", "k:\u{2192}"], "into folder / open file"),
             (&["k:h", "s:", "k:\u{2190}"], "out to parent"),
             (&["k:-", "t:\u{00b7}", "k:~"], "last place, Home"),
+            (
+                &[
+                    "k:Alt",
+                    "k:\u{2190}",
+                    "t:\u{00b7}",
+                    "k:Alt",
+                    "k:\u{2192}",
+                    "t:\u{00b7}",
+                    "k:Alt",
+                    "k:\u{2191}",
+                ],
+                "back, forward, parent",
+            ),
         ],
     ),
     (
@@ -4585,14 +4603,25 @@ const HELP: &[(&str, &[(&[&str], &str)])] = &[
         "FILES",
         &[
             (&["k:y", "s:", "k:x", "s:", "k:p"], "copy, cut, paste"),
+            (
+                &[
+                    "k:Ctrl", "k:c", "t:\u{00b7}", "k:Ctrl", "k:x", "t:\u{00b7}", "k:Ctrl",
+                    "k:v",
+                ],
+                "copy, cut, paste",
+            ),
             (&["k:r", "s:", "k:F2"], "rename"),
             (&["k:a", "t:\u{00b7}", "k:A"], "new file, new folder"),
+            (&["k:Ctrl", "k:Shift", "k:N"], "new folder"),
             (&["k:e", "t:\u{00b7}", "k:z"], "extract, zip"),
         ],
     ),
     (
         "CAREFUL",
-        &[(&["k:D", "s:", "k:Del"], "move to Trash"), (&["k:u"], "undo last action")],
+        &[
+            (&["k:D", "s:", "k:Del"], "move to Trash"),
+            (&["k:u", "s:", "k:Ctrl", "k:z"], "undo last action"),
+        ],
     ),
     (
         "FIND AND VIEW",
