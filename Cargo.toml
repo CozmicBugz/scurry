@@ -1,0 +1,22 @@
+[package]
+name = "scurry"
+version = "0.4.7"
+edition = "2021"
+description = "Scurry — a small, keyboard-first file manager. Rust + GTK4."
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CozmicBugz/scurry"
+homepage = "https://github.com/CozmicBugz/scurry"
+
+[dependencies]
+gtk4 = { version = "0.10", features = ["v4_12"] }
+# Feature unification switches these on for gtk4's own copies too:
+# gio v2_72 for File::move_async, gdk v4_8 for gdk::FileList.
+gio = { version = "0.21", features = ["v2_72"] }
+gdk4 = { version = "0.10", features = ["v4_8"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Scurry
+Comment=Keyboard-first file manager — three panes, marks, archives
+Exec=scurry %U
+Icon=scurry
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+Keywords=files;file manager;folders;
