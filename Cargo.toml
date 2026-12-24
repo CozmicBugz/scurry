@@ -1,6 +1,6 @@
 [package]
 name = "scurry"
-version = "0.4.11"
+version = "0.4.12"
 edition = "2021"
 description = "Scurry — a small, keyboard-first file manager. Rust + GTK4."
 license = "GPL-3.0-or-later"
