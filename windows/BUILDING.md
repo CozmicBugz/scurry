@@ -57,6 +57,14 @@ exe's imports (61 DLLs for 0.4.10) + `gspawn-win64-helper*.exe` +
 
 ## Known Windows behaviour differences (honest list)
 
+- Tree copies on Windows use the portable fallback engine
+  (cfg(not(unix)) copy_file_native): chunked read/write instead
+  of copy_file_range, permissions via set_permissions, and the
+  copied file's modified time is NOT preserved (std has no
+  portable mtime setter). Symlink entries are recreated with
+  symlink_file/symlink_dir, which Windows may refuse without
+  the privilege or Developer Mode; a refusal counts as that
+  entry's copy failure.
 - Undo-restore from Trash (Ctrl+Z after a delete) reads the
   freedesktop trash layout; Windows deletes go to the Recycle Bin via
   GIO, so restore finds nothing to restore. Delete itself works.
