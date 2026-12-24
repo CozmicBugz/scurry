@@ -41,6 +41,11 @@
 //                           SCURRY_SELFTEST_* lines, then quit
 //   SCURRY_KBTEST=1         keyboard-only exercise of the core ops via
 //                           kb_command (SCURRY_KBTEST_* lines), then quit
+//   SCURRY_KBTEST_TREEVIEW=1  bug #60 rig: watch the directory view
+//                           (model count + loading flag, sampled every
+//                           25 ms) while real transfers run — into the
+//                           viewed folder, and elsewhere while
+//                           navigating (SCURRY_KBTEST_TV_* lines)
 //   SCURRY_SIZE=WxH         open at this size (for screenshots)
 //   SCURRY_STATE_FILE=path  write the visible state there on every change
 //   SCURRY_NO_UPDATE_CHECK=1  never ask GitHub for a newer Scurry
@@ -476,6 +481,14 @@ struct State {
     sync_queued: Cell<bool>,
     hint_mode: Cell<u8>,
     preview_gen: Cell<u64>,
+    /// Bug #62: the opened folder's own modified time for the empty
+    /// view's status line, fetched on a worker thread. render_status
+    /// used to stat the folder synchronously on the main thread; on a
+    /// hard NFS mount with a sick route that one stat can block for
+    /// the whole NFS timeout and the window stops answering
+    /// ("application not responding" opening the Bugz share).
+    folder_mtime: RefCell<Option<(PathBuf, String)>>,
+    folder_mtime_fetching: RefCell<Option<PathBuf>>,
     preview_kind: RefCell<String>,
     preview_foot: RefCell<String>,
     preview_dir: RefCell<Option<PathBuf>>,
@@ -502,7 +515,16 @@ struct State {
     st_right: gtk::Box,
     mid_stack: gtk::Stack,
     empty_title: gtk::Label,
+    empty_detail: gtk::Label,
     empty_hints: gtk::Box,
+    /// Bug #62: per-folder guard for the one empty-listing retry,
+    /// whether the retry's probe access failed, and the access
+    /// error to present instead of "Empty folder" when a folder
+    /// cannot be read at all (an automount whose mount never lands
+    /// must not pose as an empty folder).
+    empty_retry_for: RefCell<Option<PathBuf>>,
+    empty_probe_failed: RefCell<Option<PathBuf>>,
+    listing_error: RefCell<Option<(PathBuf, String)>>,
     filter_box: gtk::Box,
     filter_entry: gtk::Text,
     filter_count: gtk::Label,
@@ -1125,14 +1147,12 @@ fn render_status(state: &Rc<State>) {
         left.push((fmt_mode(info.attribute_uint32("unix::mode")), ""));
     } else if !state.mid.dir.is_loading() {
         left.push(("0 items".to_string(), ""));
-        if let Ok(md) = std::fs::metadata(path_of(&cur_dir)) {
-            if let Ok(t) = md.modified() {
-                if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
-                    left.push((
-                        fmt_when(glib::DateTime::from_unix_utc(d.as_secs() as i64).ok()),
-                        "",
-                    ));
-                }
+        // Bug #62: the folder's modified time comes from the cache
+        // fetch_folder_mtime fills on a worker thread — never a
+        // synchronous stat here (see the folder_mtime field note).
+        if let Some((p, when)) = state.folder_mtime.borrow().as_ref() {
+            if *p == path_of(&cur_dir) {
+                left.push((when.clone(), ""));
             }
         }
     }
@@ -1340,14 +1360,57 @@ fn navigate_to(state: &Rc<State>, file: gio::File, push: bool, land: Option<Stri
     *state.note.borrow_mut() = None;
     // Children of this folder get counted fresh on every visit.
     state.counts.borrow_mut().retain(|p, _| p.parent() != Some(path.as_path()));
+    // Bug #62: a fresh folder gets a fresh empty-listing verdict.
+    *state.empty_retry_for.borrow_mut() = None;
+    *state.empty_probe_failed.borrow_mut() = None;
+    *state.listing_error.borrow_mut() = None;
     state.mid.target.set(0.0);
     state.mid.scroller.vadjustment().set_value(0.0);
     state.mid.dir.set_file(Some(&file));
     state.par.dir.set_file(file.parent().as_ref());
     rebuild_path(state, &path);
     update_free_space(state, &file);
+    fetch_folder_mtime(state, &path);
     queue_sync(state);
     refresh_actions(state);
+}
+
+/// Bug #62: fetch the opened folder's own modified time off the main
+/// thread (see the folder_mtime field note on State). The result is
+/// cached keyed by folder; render_status reads the cache and never
+/// stats synchronously, so opening a folder on a stalled network
+/// share cannot freeze the window.
+fn fetch_folder_mtime(state: &Rc<State>, path: &Path) {
+    let cached = state.folder_mtime.borrow().as_ref().map(|(p, _)| p.clone());
+    if cached.as_deref() == Some(path) {
+        return;
+    }
+    let fetching = state.folder_mtime_fetching.borrow().clone();
+    if fetching.as_deref() == Some(path) {
+        return;
+    }
+    *state.folder_mtime_fetching.borrow_mut() = Some(path.to_path_buf());
+    let p = path.to_path_buf();
+    let job = spawn_own_thread(move || {
+        let md = std::fs::metadata(&p).ok()?;
+        let t = md.modified().ok()?;
+        let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(fmt_when(glib::DateTime::from_unix_utc(d.as_secs() as i64).ok()))
+    });
+    let st = state.clone();
+    let want = path.to_path_buf();
+    glib::spawn_future_local(async move {
+        let got = job.await.ok().flatten();
+        if st.folder_mtime_fetching.borrow().as_ref() == Some(&want) {
+            *st.folder_mtime_fetching.borrow_mut() = None;
+        }
+        if path_of(&st.current.borrow()) == want {
+            if let Some(when) = got {
+                *st.folder_mtime.borrow_mut() = Some((want, when));
+                render_status(&st);
+            }
+        }
+    });
 }
 
 /// Header path: Home is "~", parts in muted text, the last part bold.
@@ -1953,11 +2016,116 @@ impl TreeProgress {
     }
 }
 
+/// 0.4.11: copy one regular file with Scurry's own engine instead of
+/// GIO's copy. The data moves with copy_file_range in 8 MiB chunks —
+/// on a copy-on-write filesystem the kernel clones the extents, and
+/// elsewhere it copies in-kernel; when the syscall refuses (EXDEV,
+/// EINVAL, ENOSYS, EOPNOTSUPP, EBADF, EPERM) the engine falls back to
+/// a buffered read/write loop from wherever the copy had reached.
+/// Afterwards the destination gets the source's exact mode (fchmod)
+/// and times (futimens) — the same end state GIO's copy produced.
+/// Progress is reported per chunk and cancellation is honoured
+/// between chunks, as the GIO progress callback did. On any failure
+/// the part-copied destination is removed, as GIO's copy removed it.
+/// Measured against GIO's per-file copy on the copy-engines bench
+/// (experiments/copy-engines/INVENTION-RESULTS.md): this engine is
+/// why folder copies of many small files run ~1.5x faster.
+fn copy_file_native(src: &Path, dest: &Path, progress: &TreeProgress) -> Result<(), String> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    use std::os::unix::io::AsRawFd;
+
+    let s = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let meta = s.metadata().map_err(|e| e.to_string())?;
+    let total = meta.len();
+    let d = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let body = (|| -> Result<(), String> {
+        let mut copied: u64 = 0;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cfr_live = true;
+        while copied < total {
+            if progress.cancelled() {
+                return Err("cancelled".to_string());
+            }
+            if cfr_live {
+                let want = (total - copied).min(8 * 1024 * 1024);
+                let mut off_in = copied as i64;
+                let mut off_out = copied as i64;
+                let n = unsafe {
+                    libc::copy_file_range(
+                        s.as_raw_fd(),
+                        &mut off_in,
+                        d.as_raw_fd(),
+                        &mut off_out,
+                        want as usize,
+                        0,
+                    )
+                };
+                if n < 0 {
+                    let e = std::io::Error::last_os_error();
+                    match e.raw_os_error() {
+                        Some(libc::EXDEV)
+                        | Some(libc::EINVAL)
+                        | Some(libc::ENOSYS)
+                        | Some(libc::EOPNOTSUPP)
+                        | Some(libc::EBADF)
+                        | Some(libc::EPERM) => {
+                            cfr_live = false;
+                            if buf.is_empty() {
+                                buf = vec![0u8; 1024 * 1024];
+                            }
+                            continue;
+                        }
+                        _ => return Err(e.to_string()),
+                    }
+                }
+                if n == 0 {
+                    break; // Source shrank mid-copy; what is there is there.
+                }
+                copied += n as u64;
+            } else {
+                let want = ((total - copied) as usize).min(buf.len());
+                let n = s
+                    .read_at(&mut buf[..want], copied)
+                    .map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                d.write_all_at(&buf[..n], copied)
+                    .map_err(|e| e.to_string())?;
+                copied += n as u64;
+            }
+            progress.file_progress(copied);
+        }
+        let mode = meta.mode() & 0o7777;
+        if unsafe { libc::fchmod(d.as_raw_fd(), mode as libc::mode_t) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let times = [
+            libc::timespec {
+                tv_sec: meta.atime(),
+                tv_nsec: meta.atime_nsec(),
+            },
+            libc::timespec {
+                tv_sec: meta.mtime(),
+                tv_nsec: meta.mtime_nsec(),
+            },
+        ];
+        if unsafe { libc::futimens(d.as_raw_fd(), times.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    })();
+    if body.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    body
+}
+
 /// Copy `src` to `dest` (which must not exist), going into folders. Links are
 /// copied as links and never followed, so there are no loops. Keeps going
 /// after a failure and counts it. Runs on a worker thread: std::fs for the
-/// walk, GIO's copy for each file (keeps mode and modified time, as the
-/// single-file paste does).
+/// walk, the native engine (copy_file_native) for each file — it keeps
+/// mode and modified time, as the single-file paste's GIO copy does.
 fn copy_tree(top: &Path, src: &Path, dest: &Path, progress: &mut TreeProgress, out: &mut TreeResult) {
     if progress.cancelled() {
         out.cancelled = true;
@@ -1996,32 +2164,31 @@ fn copy_tree(top: &Path, src: &Path, dest: &Path, progress: &mut TreeProgress, o
             gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
             Some(&progress.cancellable()),
         );
-    } else if ft.is_file() || ft.is_symlink() {
-        // 0.4.7: GIO reports this file's bytes as they land, so the
-        // strip moves during a big file, not only between files.
+    } else if ft.is_symlink() {
+        // A link is copied as a link: same target, never followed —
+        // what GIO's copy with NOFOLLOW_SYMLINKS did here before
+        // 0.4.11, done directly.
         progress.file_start(src);
-        let size = if ft.is_file() {
-            std::fs::symlink_metadata(src).map(|m| m.len()).unwrap_or(0)
-        } else {
-            0
-        };
-        let canc = progress.cancellable();
-        let shared: &TreeProgress = progress;
-        let mut cb = move |cur: i64, _total: i64| {
-            shared.file_progress(cur.max(0) as u64);
-        };
-        match gio::File::for_path(src).copy(
-            &gio::File::for_path(dest),
-            gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
-            Some(&canc),
-            Some(&mut cb),
-        ) {
+        match std::fs::read_link(src) {
+            Ok(target) => match std::os::unix::fs::symlink(&target, dest) {
+                Ok(()) => progress.file_done(0),
+                Err(e) => out.fail(top, src, &e.to_string()),
+            },
+            Err(e) => out.fail(top, src, &e.to_string()),
+        }
+    } else if ft.is_file() {
+        // 0.4.7: the engine reports this file's bytes as they land,
+        // so the strip moves during a big file, not only between
+        // files. 0.4.11: the engine is Scurry's own (copy_file_native).
+        progress.file_start(src);
+        let size = std::fs::symlink_metadata(src).map(|m| m.len()).unwrap_or(0);
+        match copy_file_native(src, dest, progress) {
             Ok(()) => progress.file_done(size),
-            Err(e) => {
+            Err(msg) => {
                 if progress.cancelled() {
                     out.cancelled = true;
                 } else {
-                    out.fail(top, src, e.message());
+                    out.fail(top, src, &msg);
                 }
             }
         }
@@ -2076,6 +2243,43 @@ fn move_tree(src: &Path, dest: &Path, progress: &mut TreeProgress) -> Result<(),
     Err(format!("it was copied, but the original could not be removed ({why})"))
 }
 
+/// Run `func` on a thread of Scurry's own and deliver its result to
+/// a future on the main context. NOT gio::spawn_blocking: that runs
+/// on GIO's shared thread pool (gio's task.rs says so outright —
+/// "shared with other Gio async I/O operations"), and it is the
+/// same pool GtkDirectoryList needs to enumerate a folder. A
+/// transfer starts one blocking job per top-level folder; with
+/// ten or more folders every pool thread is busy copying, and a
+/// folder opened mid-transfer cannot enumerate until a copy ends —
+/// the view sits empty and loading, i.e. blank, for the duration
+/// (bug #60; rig build/bug60-tv-rig.sh: 12 trees delayed a fresh
+/// listing to 2,936 ms, 6 trees listed in 35 ms). A dedicated
+/// thread per tree keeps GIO's pool free for listings; the copy
+/// engine itself is untouched, so the speed is untouched. A panic
+/// in the worker comes back as Err(()), like a lost JoinHandle.
+fn spawn_own_thread<T, F>(func: F) -> impl std::future::Future<Output = Result<T, ()>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel::<Result<T, ()>>();
+    std::thread::spawn(move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(func)).map_err(|_| ());
+        let _ = tx.send(res);
+    });
+    async move {
+        loop {
+            match rx.try_recv() {
+                Ok(res) => return res,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    glib::timeout_future(Duration::from_millis(5)).await;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(()),
+            }
+        }
+    }
+}
+
 /// Run move_tree off the window's thread, with a counting status line, and
 /// hand the result to `done` back on the window's thread.
 fn move_tree_async(
@@ -2094,7 +2298,7 @@ fn move_tree_async(
         glib::ControlFlow::Continue
     });
     glib::spawn_future_local(async move {
-        let work = gio::spawn_blocking(move || {
+        let work = spawn_own_thread(move || {
             let mut tp = TreeProgress::count_only(p_worker);
             move_tree(&src, &dest, &mut tp)
         });
@@ -2136,7 +2340,7 @@ fn copy_tree_meter(
     done: impl FnOnce(Result<TreeResult, ()>) + 'static,
 ) {
     glib::spawn_future_local(async move {
-        let work = gio::spawn_blocking(move || {
+        let work = spawn_own_thread(move || {
             let mut tp = TreeProgress::for_meter(meter, slot);
             let mut out = TreeResult::default();
             copy_tree(&src, &src, &dest, &mut tp, &mut out);
@@ -2155,7 +2359,7 @@ fn move_tree_meter(
     done: impl FnOnce(Result<(), String>) + 'static,
 ) {
     glib::spawn_future_local(async move {
-        let work = gio::spawn_blocking(move || {
+        let work = spawn_own_thread(move || {
             let mut tp = TreeProgress::for_meter(meter, slot);
             move_tree(&src, &dest, &mut tp)
         });
@@ -2421,7 +2625,7 @@ fn transfer(state: &Rc<State>, paths: &[PathBuf], dest_dir: &Path, cut: bool) ->
     glib::spawn_future_local(async move {
         let meter_w = meter.clone();
         let paths_w: Vec<PathBuf> = items.iter().map(|i| i.src.clone()).collect();
-        let work = gio::spawn_blocking(move || {
+        let work = spawn_own_thread(move || {
             let mut out = Vec::new();
             for pth in &paths_w {
                 let mut t = PathTotals::default();
@@ -3780,6 +3984,27 @@ fn kb_command(state: &Rc<State>, cmd: &str) -> bool {
                 }
             }
         }
+        "select-all" => {
+            // Ctrl+A (bug #61): mark every row the view is showing —
+            // the same set selected_infos then acts on, so yank,
+            // cut, trash and the rest take the whole folder. Typing
+            // contexts never reach this command: the key handler
+            // routes keys to the filter line while it is open (its
+            // GtkText keeps its own select-all), and the rename/new
+            // dialogs are separate windows this controller never sees.
+            {
+                let mut marks = state.marks.borrow_mut();
+                for i in 0..mid_count(state) {
+                    if let Some(info) = info_at(state, i) {
+                        marks.insert(info_name(&info));
+                    }
+                }
+            }
+            *state.visual_anchor.borrow_mut() = None;
+            refresh_row_states(state, PaneKind::Mid);
+            render_status(state);
+            refresh_actions(state);
+        }
         "visual" => {
             let on = state.visual_anchor.borrow().is_some();
             if on {
@@ -4215,12 +4440,33 @@ fn sync(state: &Rc<State>) {
         state.marks.borrow_mut().retain(|m| present.contains(m));
     }
 
+    maybe_retry_empty_listing(state);
+
     if n > 0 {
         state.mid_stack.set_visible_child_name("list");
     } else if !loading {
         let filtered = state.filter_text.borrow().is_some();
-        state.empty_title.set_text(if filtered { "Nothing matches" } else { "Empty folder" });
-        state.empty_hints.set_visible(!filtered);
+        let lerr = if filtered {
+            None
+        } else {
+            state
+                .listing_error
+                .borrow()
+                .clone()
+                .filter(|(p, _)| *p == path_of(&state.current.borrow()))
+        };
+        if let Some((_, msg)) = lerr {
+            // Bug #62: an unreadable folder says so — it never
+            // poses as an empty one.
+            state.empty_title.set_text("Couldn't open this folder");
+            state.empty_detail.set_text(&msg);
+            state.empty_detail.set_visible(true);
+            state.empty_hints.set_visible(false);
+        } else {
+            state.empty_title.set_text(if filtered { "Nothing matches" } else { "Empty folder" });
+            state.empty_detail.set_visible(false);
+            state.empty_hints.set_visible(!filtered);
+        }
         state.mid_stack.set_visible_child_name("empty");
     }
 
@@ -4230,6 +4476,62 @@ fn sync(state: &Rc<State>) {
     render_status(state);
     update_preview(state);
     refresh_actions(state);
+}
+
+/// Bug #62: a finished listing with zero items is not always an
+/// empty folder. On an automount point (a NAS share that hooks on
+/// first access), the first enumeration can read the bare mount
+/// point before the mount lands and report "empty" for a share
+/// full of files — and if the mount itself fails, "empty" is a
+/// lie twice over. So once per folder visit, an empty finished
+/// listing earns one probe: a real access on a worker thread (on
+/// an automount, the access itself triggers the mount and waits
+/// for it to land or fail — the window never blocks on it), then
+/// one re-listing. If the folder still reads empty afterwards,
+/// the verdict stands — unless access itself failed or the
+/// listing reported an error, which is surfaced as an error
+/// state in the empty pane instead of "Empty folder".
+fn maybe_retry_empty_listing(state: &Rc<State>) {
+    if state.mid.dir.is_loading() || mid_count(state) > 0 {
+        return;
+    }
+    if state.filter_text.borrow().is_some() {
+        return; // an empty FILTER result is not a listing failure
+    }
+    let cur = path_of(&state.current.borrow());
+    let retried = state.empty_retry_for.borrow().as_ref() == Some(&cur);
+    if retried {
+        let msg = if let Some(e) = state.mid.dir.error() {
+            Some(format!("Scurry couldn't read this folder: {}", e.message()))
+        } else if state.empty_probe_failed.borrow().as_ref() == Some(&cur) {
+            Some(
+                "Scurry couldn't access this folder. If it's a network share, its mount may have failed."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let new = msg.map(|m| (cur.clone(), m));
+        if *state.listing_error.borrow() != new {
+            *state.listing_error.borrow_mut() = new;
+        }
+        return;
+    }
+    *state.empty_retry_for.borrow_mut() = Some(cur.clone());
+    let probe = cur.clone();
+    let job = spawn_own_thread(move || std::fs::metadata(&probe).is_ok());
+    let st = state.clone();
+    let file = state.current.borrow().clone();
+    glib::spawn_future_local(async move {
+        let ok = job.await.unwrap_or(false);
+        if !ok {
+            *st.empty_probe_failed.borrow_mut() = Some(cur.clone());
+        }
+        if path_of(&st.current.borrow()) == cur && !st.mid.dir.is_loading() && mid_count(&st) == 0 {
+            st.mid.dir.set_file(Some(&file));
+            queue_sync(&st);
+        }
+    });
 }
 
 /// Count what is inside each folder of the current listing, off the
@@ -4258,7 +4560,16 @@ fn request_counts(state: &Rc<State>) {
     let hidden = state.show_hidden.get();
     let st = state.clone();
     glib::spawn_future_local(async move {
-        let job = gio::spawn_blocking(move || {
+        // Bug #62, same family as #60: this sweep used to run on
+        // gio::spawn_blocking — GIO's shared thread pool, the one
+        // folder listings enumerate through — so on a stalled
+        // network share its read_dir calls clogged the pool behind
+        // the listings. It runs on Scurry's own thread now. (A
+        // streaming variant that delivered each count as it landed
+        // measurably delayed listings under heavy copy load —
+        // TREEVIEW rig scenario E went from ~0.3 s to ~4-6 s — so
+        // delivery stays one batch, as before, just off the pool.)
+        let job = spawn_own_thread(move || {
             let mut out: Vec<(PathBuf, u32)> = Vec::new();
             for p in todo {
                 let n = match std::fs::read_dir(&p) {
@@ -4579,7 +4890,10 @@ fn update_preview(state: &Rc<State>) {
         glib::spawn_future_local(async move {
             let ct = ctype.clone();
             let p = path.clone();
-            let job = gio::spawn_blocking(move || load_preview(&p, &ct, size));
+            // Bug #62: own thread, not GIO's shared pool — a preview
+            // read on a stalled share must not sit in the pool the
+            // folder listings enumerate through.
+            let job = spawn_own_thread(move || load_preview(&p, &ct, size));
             let pv = job.await.unwrap_or(Pv::Nothing);
             if st2.preview_gen.get() != gen {
                 return;
@@ -4683,6 +4997,7 @@ const HELP: &[(&str, &[(&[&str], &str)])] = &[
         &[
             (&["k:Space"], "mark / unmark row"),
             (&["k:v"], "mark a range"),
+            (&["k:Ctrl", "k:a"], "mark every row"),
             (&["k:Esc"], "clear marks, filter"),
         ],
     ),
@@ -4993,6 +5308,257 @@ fn run_bigtest(state: Rc<State>, app: gtk::Application) {
     });
 }
 
+/// Bug #60 rig (SCURRY_KBTEST_TREEVIEW=1): Jacob's report — while a
+/// transfer runs, the directory view shows blank for the whole
+/// duration. The driver script lays out a fixture next to the start
+/// folder (the viewed folder, holding keep-* files):
+///   ../srcA, ../srcB   folders of many files (tree-copy sources)
+///   ../loose           a folder of loose files (multi-file paste)
+///   ../other, ../fresh folders of keep-* files (navigation targets)
+///   ../scratch         an empty folder (unrelated destination)
+/// A sampler records (current dir, model count, loading) every 25 ms
+/// for the whole run; each scenario then reports the worst the view
+/// ever got while it ran: the minimum count of PRE-EXISTING items,
+/// the longest run of samples at zero, and the longest run spent
+/// loading. Scenario C also copies cross-device to /tmp (a real
+/// streaming window, not a CoW clone) and navigates mid-flight.
+fn run_treeview_test(state: Rc<State>, app: gtk::Application) {
+    // (t_ms, dir, count, loading)
+    let samples: Rc<RefCell<Vec<(u128, PathBuf, u32, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let st = state.clone();
+        let samples = samples.clone();
+        glib::spawn_future_local(async move {
+            let t0 = Instant::now();
+            loop {
+                glib::timeout_future(Duration::from_millis(25)).await;
+                let dir = path_of(&st.current.borrow());
+                samples.borrow_mut().push((
+                    t0.elapsed().as_millis(),
+                    dir,
+                    mid_count(&st),
+                    st.mid.dir.is_loading(),
+                ));
+            }
+        });
+    }
+    glib::spawn_future_local(async move {
+        let st = &state;
+        let all_ok = Cell::new(true);
+        let check = |name: &str, ok: bool| {
+            println!("SCURRY_KBTEST_TV_{}={}", name, if ok { "OK" } else { "FAIL" });
+            all_ok.set(all_ok.get() && ok);
+        };
+        let stat = |name: &str, val: String| {
+            println!("SCURRY_KBTEST_TV_{}={}", name, val);
+        };
+        let start = path_of(&st.current.borrow());
+        let base = start.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        // Wait for the first listing to land.
+        for _ in 0..200 {
+            if mid_count(st) > 0 {
+                break;
+            }
+            glib::timeout_future(Duration::from_millis(25)).await;
+        }
+        let baseline = mid_count(st);
+        stat("BASELINE", baseline.to_string());
+        check("LISTED", baseline > 0);
+        let mark = || samples.borrow().len();
+        // Worst view health over samples [from, to) taken in `dir`:
+        // (min count, longest zero run ms, longest loading run ms)
+        let worst = |from: usize, to: usize, dir: &Path| {
+            let s = samples.borrow();
+            let mut min = u32::MAX;
+            let (mut zrun, mut zmax, mut lrun, mut lmax) = (0u128, 0u128, 0u128, 0u128);
+            let mut prev_t = 0u128;
+            for (t, d, c, l) in &s[from..to.min(s.len())] {
+                if d != dir {
+                    continue;
+                }
+                min = min.min(*c);
+                if *c == 0 {
+                    zrun += t.saturating_sub(prev_t).max(25);
+                    zmax = zmax.max(zrun);
+                } else {
+                    zrun = 0;
+                }
+                if *l {
+                    lrun += t.saturating_sub(prev_t).max(25);
+                    lmax = lmax.max(lrun);
+                } else {
+                    lrun = 0;
+                }
+                prev_t = *t;
+            }
+            (if min == u32::MAX { 0 } else { min }, zmax, lmax)
+        };
+        let wait_settle = |stc: Rc<State>| async move {
+            for _ in 0..4800 {
+                if !stc.transfer_busy.get() {
+                    break;
+                }
+                glib::timeout_future(Duration::from_millis(25)).await;
+            }
+            glib::timeout_future(Duration::from_millis(300)).await;
+        };
+
+        // --- A: tree copy of srcA INTO the viewed folder.
+        let a0 = mark();
+        transfer(st, &[base.join("srcA")], &start, false);
+        wait_settle(state.clone()).await;
+        let (a_min, a_zero, a_load) = worst(a0, mark(), &start);
+        stat("A_MIN", a_min.to_string());
+        stat("A_ZERO_MS", a_zero.to_string());
+        stat("A_LOAD_MS", a_load.to_string());
+        check("A_VIEW_STAYS", a_min >= baseline && a_zero == 0);
+
+        // --- B: many loose files copied INTO the viewed folder.
+        let base_b = mid_count(st);
+        let loose: Vec<PathBuf> = std::fs::read_dir(base.join("loose"))
+            .map(|rd| rd.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        let b0 = mark();
+        transfer(st, &loose, &start, false);
+        wait_settle(state.clone()).await;
+        let (b_min, b_zero, b_load) = worst(b0, mark(), &start);
+        stat("B_MIN", b_min.to_string());
+        stat("B_ZERO_MS", b_zero.to_string());
+        stat("B_LOAD_MS", b_load.to_string());
+        check("B_VIEW_STAYS", b_min >= base_b && b_zero == 0);
+
+        // --- C: unrelated view + a streaming copy elsewhere, and a
+        // navigation while it runs.
+        let other = base.join("other");
+        navigate_to(st, gio::File::for_path(&other), false, None);
+        for _ in 0..200 {
+            if mid_count(st) > 0 {
+                break;
+            }
+            glib::timeout_future(Duration::from_millis(25)).await;
+        }
+        let other_n = mid_count(st);
+        let c0 = mark();
+        let tmp_dest = PathBuf::from("/tmp/scurry-tv-dest");
+        let _ = std::fs::create_dir_all(&tmp_dest);
+        transfer(st, &[base.join("srcB")], &tmp_dest, false);
+        // Let it get going, then navigate to a fresh folder mid-flight.
+        glib::timeout_future(Duration::from_millis(300)).await;
+        let was_busy = st.transfer_busy.get();
+        let fresh = base.join("fresh");
+        let nav_at = Instant::now();
+        navigate_to(st, gio::File::for_path(&fresh), false, None);
+        let mut listed_ms = -1i64;
+        for _ in 0..240 {
+            glib::timeout_future(Duration::from_millis(25)).await;
+            if mid_count(st) == other_n && other_n > 0 {
+                listed_ms = nav_at.elapsed().as_millis() as i64;
+                break;
+            }
+        }
+        let busy_at_list = st.transfer_busy.get();
+        wait_settle(state.clone()).await;
+        let (c_min, c_zero, c_load) = worst(c0, mark(), &other);
+        stat("C_MIN", c_min.to_string());
+        stat("C_ZERO_MS", c_zero.to_string());
+        stat("C_LOAD_MS", c_load.to_string());
+        stat("C_NAV_LISTED_MS", listed_ms.to_string());
+        stat("C_NAV_WHILE_BUSY", busy_at_list.to_string());
+        check("C_VIEW_STAYS", c_min >= other_n && c_zero == 0);
+        check("C_NAV_LISTS", was_busy && listed_ms >= 0 && listed_ms < 2000);
+
+        // --- D: MANY tree copies at once (one per top-level folder,
+        // the multi-folder paste), then navigate mid-flight. The
+        // tree copies run on GIO's shared blocking pool — the same
+        // pool GtkDirectoryList enumerates through. If enough trees
+        // saturate it, a fresh folder cannot list until one ends:
+        // the view sits blank for the duration (Jacob's report).
+        let n_trees: usize = std::env::var("SCURRY_TV_TREES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(12);
+        let trees: Vec<PathBuf> = (1..=n_trees)
+            .map(|i| base.join(format!("trees/t{i:02}")))
+            .filter(|p| p.is_dir())
+            .collect();
+        stat("D_TREES", trees.len().to_string());
+        let dest2 = PathBuf::from("/tmp/scurry-tv-dest2");
+        let _ = std::fs::create_dir_all(&dest2);
+        transfer(st, &trees, &dest2, false);
+        glib::timeout_future(Duration::from_millis(300)).await;
+        let d_busy = st.transfer_busy.get();
+        let fresh2 = base.join("fresh2");
+        let d_nav = Instant::now();
+        navigate_to(st, gio::File::for_path(&fresh2), false, None);
+        let mut d_listed = -1i64;
+        for _ in 0..480 {
+            glib::timeout_future(Duration::from_millis(25)).await;
+            if mid_count(st) == other_n && other_n > 0 {
+                d_listed = d_nav.elapsed().as_millis() as i64;
+                break;
+            }
+        }
+        let d_busy_at_list = st.transfer_busy.get();
+        wait_settle(state.clone()).await;
+        stat("D_NAV_LISTED_MS", d_listed.to_string());
+        stat("D_BUSY_AT_START", d_busy.to_string());
+        stat("D_BUSY_AT_LIST", d_busy_at_list.to_string());
+        check("D_NAV_LISTS", d_busy && d_listed >= 0 && d_listed < 2000);
+
+        // --- E: MANY loose files at once (the multi-select paste).
+        // Every file is its own GIO async copy — hundreds of GTasks
+        // on GIO's shared pool, the same machinery a fresh folder's
+        // enumeration needs. Sources sit on tmpfs so the copies
+        // really stream instead of cloning. Navigate mid-flight and
+        // time the listing; also watch the folder being copied INTO.
+        let loose_src = PathBuf::from("/tmp/scurry-tv-loose");
+        let many: Vec<PathBuf> = std::fs::read_dir(&loose_src)
+            .map(|rd| {
+                let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                v.sort();
+                v
+            })
+            .unwrap_or_default();
+        stat("E_FILES", many.len().to_string());
+        navigate_to(st, gio::File::for_path(&other), false, None);
+        for _ in 0..200 {
+            if mid_count(st) == other_n {
+                break;
+            }
+            glib::timeout_future(Duration::from_millis(25)).await;
+        }
+        let scratch2 = base.join("scratch2");
+        let _ = std::fs::create_dir_all(&scratch2);
+        transfer(st, &many, &scratch2, false);
+        glib::timeout_future(Duration::from_millis(300)).await;
+        let e_busy = st.transfer_busy.get();
+        let e_nav = Instant::now();
+        navigate_to(st, gio::File::for_path(&fresh2), false, None);
+        let mut e_listed = -1i64;
+        for _ in 0..480 {
+            glib::timeout_future(Duration::from_millis(25)).await;
+            if mid_count(st) == other_n && other_n > 0 {
+                e_listed = e_nav.elapsed().as_millis() as i64;
+                break;
+            }
+        }
+        let e_busy_at_list = st.transfer_busy.get();
+        wait_settle(state.clone()).await;
+        stat("E_NAV_LISTED_MS", e_listed.to_string());
+        stat("E_BUSY_AT_START", e_busy.to_string());
+        stat("E_BUSY_AT_LIST", e_busy_at_list.to_string());
+        check("E_NAV_LISTS", e_busy && e_listed >= 0 && e_listed < 2000);
+
+        println!(
+            "SCURRY_KBTEST_TV_VERDICT={}",
+            if all_ok.get() { "PASS" } else { "FAIL" }
+        );
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        app.quit();
+    });
+}
+
 fn run_kbtest(state: Rc<State>, app: gtk::Application) {
     glib::spawn_future_local(async move {
         let st = &state;
@@ -5024,6 +5590,13 @@ fn run_kbtest(state: Rc<State>, app: gtk::Application) {
         kb_command(st, "yank");
         kb_command(st, "escape");
         check("ESC_CLEARS", st.marks.borrow().is_empty());
+        kb_command(st, "select-all");
+        check(
+            "SELECT_ALL",
+            st.marks.borrow().len() == 3 && selected_paths(st).len() == 3,
+        );
+        kb_command(st, "escape");
+        check("SELECT_ALL_CLEARED", st.marks.borrow().is_empty());
         kb_command(st, "top");
         kb_command(st, "open");
         wait().await;
@@ -5286,6 +5859,11 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
     let empty_icon = glyph_area(34, 2.6, "k-dir");
     empty_icon.add_css_class("s3-empty-icon");
     let empty_title = plain("Empty folder", "s3-empty-title");
+    let empty_detail = plain("", "s3-empty-detail");
+    empty_detail.set_visible(false);
+    empty_detail.set_max_width_chars(64);
+    empty_detail.set_wrap(true);
+    empty_detail.set_justify(gtk::Justification::Center);
     let empty_hints = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     empty_hints.add_css_class("s3-empty-hints");
     empty_hints.set_halign(gtk::Align::Center);
@@ -5297,6 +5875,7 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
     }
     empty.append(&empty_icon);
     empty.append(&empty_title);
+    empty.append(&empty_detail);
     empty.append(&empty_hints);
     mid_stack.add_named(&empty, Some("empty"));
 
@@ -5569,6 +6148,8 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
         sync_queued: Cell::new(false),
         hint_mode: Cell::new(255),
         preview_gen: Cell::new(0),
+        folder_mtime: RefCell::new(None),
+        folder_mtime_fetching: RefCell::new(None),
         preview_kind: RefCell::new("none".to_string()),
         preview_foot: RefCell::new(String::new()),
         preview_dir: RefCell::new(None),
@@ -5594,7 +6175,11 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
         st_right,
         mid_stack: mid_stack.clone(),
         empty_title,
+        empty_detail,
         empty_hints,
+        empty_retry_for: RefCell::new(None),
+        empty_probe_failed: RefCell::new(None),
+        listing_error: RefCell::new(None),
         filter_box,
         filter_entry: filter_entry.clone(),
         filter_count,
@@ -5820,6 +6405,7 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
             }
             let handled = if ctrl {
                 match keyval {
+                    k if k == Key::a => kb_command(&st, "select-all"),
                     k if k == Key::c => kb_command(&st, "yank"),
                     k if k == Key::x => kb_command(&st, "cut"),
                     k if k == Key::v => kb_command(&st, "paste"),
@@ -5893,6 +6479,7 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
         && std::env::var_os("SCURRY_SELFTEST").is_none()
         && std::env::var_os("SCURRY_KBTEST").is_none()
         && std::env::var_os("SCURRY_KBTEST_BIGSOLO").is_none()
+        && std::env::var_os("SCURRY_KBTEST_TREEVIEW").is_none()
     {
         let st = state.clone();
         glib::timeout_add_local_once(Duration::from_secs(3), move || {
@@ -5929,6 +6516,8 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
     let selftest = std::env::var_os("SCURRY_SELFTEST").is_some();
     let kbtest = std::env::var_os("SCURRY_KBTEST").is_some();
     let bigtest = std::env::var_os("SCURRY_KBTEST_BIGSOLO").is_some();
+    let tvtest = std::env::var_os("SCURRY_KBTEST_TREEVIEW").is_some();
+    let slowstat = std::env::var_os("SCURRY_KBTEST_SLOWSTAT").is_some();
     let app_clone = app.clone();
     let state_map = state.clone();
     window.connect_map(move |_| {
@@ -5937,7 +6526,11 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
             use std::io::Write;
             let _ = std::io::stdout().flush();
         }
-        if bigtest {
+        if slowstat {
+            run_slowstat_test(state_map.clone(), app_clone.clone());
+        } else if tvtest {
+            run_treeview_test(state_map.clone(), app_clone.clone());
+        } else if bigtest {
             run_bigtest(state_map.clone(), app_clone.clone());
         } else if kbtest {
             run_kbtest(state_map.clone(), app_clone.clone());
@@ -5979,6 +6572,48 @@ fn main() -> glib::ExitCode {
     app.connect_activate(move |app| build_ui(app, start_dir.clone()));
     let prog = args.first().cloned().unwrap_or_else(|| "scurry".to_string());
     app.run_with_args(&[prog.as_str()])
+}
+
+/// Bug #62 rig (SCURRY_KBTEST_SLOWSTAT=1): the harness points
+/// SLOWSTAT_PATH at the folder in SCURRY_SLOWSTAT_DIR and preloads a
+/// shim that makes stat() on that folder sleep for seconds — a
+/// stalled NFS server's answer time. Scurry opens the folder while a
+/// 25 ms sampler watches its own main loop: if anything on the open
+/// path stats the folder synchronously on the UI thread, the
+/// sampler's timestamps show a gap as long as the sleep. Writes
+/// SLOWSTAT_MAXGAP_MS / SLOWSTAT=PASS|FAIL to SCURRY_SLOWSTAT_OUT.
+/// PASS bar: max gap under 4 s with a 10 s shim sleep.
+fn run_slowstat_test(state: Rc<State>, app: gtk::Application) {
+    let dir = std::env::var("SCURRY_SLOWSTAT_DIR").unwrap_or_default();
+    let out_path = std::env::var("SCURRY_SLOWSTAT_OUT").unwrap_or_default();
+    let last = Rc::new(std::cell::Cell::new(std::time::Instant::now()));
+    let maxgap = Rc::new(std::cell::Cell::new(0u128));
+    {
+        let last = last.clone();
+        let maxgap = maxgap.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(25), move || {
+            let now = std::time::Instant::now();
+            let gap = now.duration_since(last.get()).as_millis();
+            if gap > maxgap.get() {
+                maxgap.set(gap);
+            }
+            last.set(now);
+            glib::ControlFlow::Continue
+        });
+    }
+    let st = state.clone();
+    glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+        navigate_to(&st, gio::File::for_path(&dir), true, None);
+    });
+    glib::timeout_add_local_once(std::time::Duration::from_millis(17_000), move || {
+        let gap = maxgap.get();
+        let verdict = if gap < 4000 { "PASS" } else { "FAIL" };
+        let _ = std::fs::write(
+            &out_path,
+            format!("SLOWSTAT_MAXGAP_MS={gap}\nSLOWSTAT={verdict}\n"),
+        );
+        app.quit();
+    });
 }
 
 #[cfg(test)]
