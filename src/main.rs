@@ -45,6 +45,8 @@
 //   SCURRY_STATE_FILE=path  write the visible state there on every change
 //   SCURRY_NO_UPDATE_CHECK=1  never ask GitHub for a newer Scurry
 
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use gtk4 as gtk;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -865,6 +867,7 @@ fn percent_decode(s: &str) -> String {
 
 /// The top directory of the filesystem containing `p` (highest ancestor
 /// on the same device) — where per-device trash dirs live.
+#[cfg(unix)]
 fn topdir_of(p: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let mut cur = if p.is_dir() {
@@ -879,6 +882,22 @@ fn topdir_of(p: &Path) -> Option<PathBuf> {
             Ok(m) if m.dev() == dev => cur = parent,
             _ => break,
         }
+    }
+    Some(cur)
+}
+
+/// Windows has no device id to compare and no freedesktop trash dirs to
+/// find (the restore indexer that uses this reads the freedesktop layout
+/// only), so the volume root of `p` is the answer there.
+#[cfg(not(unix))]
+fn topdir_of(p: &Path) -> Option<PathBuf> {
+    let mut cur = if p.is_dir() {
+        p.to_path_buf()
+    } else {
+        p.parent()?.to_path_buf()
+    };
+    while let Some(parent) = cur.parent() {
+        cur = parent.to_path_buf();
     }
     Some(cur)
 }
@@ -2688,9 +2707,15 @@ fn download_update(info: &UpdateInfo, target: &Path) -> Result<(), String> {
                     .to_string(),
             );
         }
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| plain_reason(&e.to_string()))?;
+        // The downloaded AppImage must be executable before the swap.
+        // Only unix has modes to set; this flow is AppImage-only, so
+        // other platforms have nothing to do here.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| plain_reason(&e.to_string()))?;
+        }
         std::fs::rename(&tmp, target).map_err(|e| plain_reason(&e.to_string()))?;
         Ok(())
     })();
@@ -2883,13 +2908,31 @@ fn temp_beside(dir: &Path, prefix: &str, suffix: &str) -> PathBuf {
     dir.join(format!("{prefix}{seed:08x}{suffix}"))
 }
 
+/// Make a folder removable: owner rwx on unix, read-only flag cleared
+/// elsewhere. Used on temp trees an archive filled with read-only folders.
+#[cfg(unix)]
+fn make_removable(p: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+}
+
+/// Make a folder removable: owner rwx on unix, read-only flag cleared
+/// elsewhere. Used on temp trees an archive filled with read-only folders.
+#[cfg(not(unix))]
+fn make_removable(p: &Path) {
+    if let Ok(m) = std::fs::symlink_metadata(p) {
+        let mut perms = m.permissions();
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(p, perms);
+    }
+}
+
 /// Remove a temp tree even when the archive made read-only folders in it.
 fn remove_tree(p: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     fn open_up(p: &Path) {
         if let Ok(m) = std::fs::symlink_metadata(p) {
             if m.file_type().is_dir() {
-                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+                make_removable(p);
                 if let Ok(rd) = std::fs::read_dir(p) {
                     for e in rd.flatten() {
                         open_up(&e.path());
@@ -2958,11 +3001,59 @@ fn archive_reason(stderr: &str) -> String {
     first.strip_prefix("bsdtar: ").unwrap_or(first).to_string()
 }
 
+/// Loosen a folder so it can be renamed into a new parent: on unix, add
+/// owner rwx to its mode (the mode is handed back for restore_folder);
+/// elsewhere, clear the read-only flag if it was set (handed back as a
+/// bool). Returns None when the folder could not be read at all.
+#[cfg(unix)]
+fn loosen_folder(p: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(p).map(|m| m.permissions().mode()).ok()?;
+    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode | 0o700));
+    Some(mode)
+}
+
+/// Put back what loosen_folder changed.
+#[cfg(unix)]
+fn restore_folder(p: &Path, saved: Option<u32>) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(m) = saved {
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    }
+}
+
+/// Loosen a folder so it can be renamed into a new parent: on unix, add
+/// owner rwx to its mode (the mode is handed back for restore_folder);
+/// elsewhere, clear the read-only flag if it was set (handed back as a
+/// bool). Returns None when the folder could not be read at all.
+#[cfg(not(unix))]
+fn loosen_folder(p: &Path) -> Option<bool> {
+    let md = std::fs::metadata(p).ok()?;
+    let was_readonly = md.permissions().readonly();
+    if was_readonly {
+        let mut perms = md.permissions();
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(p, perms);
+    }
+    Some(was_readonly)
+}
+
+/// Put back what loosen_folder changed.
+#[cfg(not(unix))]
+fn restore_folder(p: &Path, saved: Option<bool>) {
+    if let Some(true) = saved {
+        if let Ok(md) = std::fs::metadata(p) {
+            let mut perms = md.permissions();
+            perms.set_readonly(true);
+            let _ = std::fs::set_permissions(p, perms);
+        }
+    }
+}
+
 /// Unpack `archive` into a new folder beside it (worker thread). The work
 /// happens in a hidden temp folder on the same disk; the last step is one
 /// rename. Any failure removes the temp folder: nothing half-unpacked stays.
 fn extract_archive(archive: &Path, stem: &str) -> Result<PathBuf, String> {
-    use std::os::unix::fs::PermissionsExt;
     let dir = archive.parent().ok_or_else(|| "no folder to unpack into".to_string())?;
     let tmp = temp_beside(dir, ".scurry-extract-", "");
     std::fs::create_dir(&tmp).map_err(|e| plain_reason(&e.to_string()))?;
@@ -2992,16 +3083,12 @@ fn extract_archive(archive: &Path, stem: &str) -> Result<PathBuf, String> {
     let dest = unique_dest_kind(dir, stem, true);
     let res = if only_dir {
         let inner = entries.remove(0);
-        // Moving a folder to a new parent needs write access to the folder itself.
-        let mode = std::fs::metadata(&inner).map(|m| m.permissions().mode()).ok();
-        if let Some(m) = mode {
-            let _ = std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(m | 0o700));
-        }
+        // Moving a folder to a new parent needs write access to the folder
+        // itself: loosen it, move it, then put its state back.
+        let saved = loosen_folder(&inner);
         let r = std::fs::rename(&inner, &dest);
         if r.is_ok() {
-            if let Some(m) = mode {
-                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(m));
-            }
+            restore_folder(&dest, saved);
             let _ = std::fs::remove_dir(&tmp);
         }
         r
