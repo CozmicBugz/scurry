@@ -479,6 +479,14 @@ struct State {
     sync_queued: Cell<bool>,
     hint_mode: Cell<u8>,
     preview_gen: Cell<u64>,
+    /// Bug #62: the opened folder's own modified time for the empty
+    /// view's status line, fetched on a worker thread. render_status
+    /// used to stat the folder synchronously on the main thread; on a
+    /// hard NFS mount with a sick route that one stat can block for
+    /// the whole NFS timeout and the window stops answering
+    /// ("application not responding" opening the Bugz share).
+    folder_mtime: RefCell<Option<(PathBuf, String)>>,
+    folder_mtime_fetching: RefCell<Option<PathBuf>>,
     preview_kind: RefCell<String>,
     preview_foot: RefCell<String>,
     preview_dir: RefCell<Option<PathBuf>>,
@@ -505,7 +513,16 @@ struct State {
     st_right: gtk::Box,
     mid_stack: gtk::Stack,
     empty_title: gtk::Label,
+    empty_detail: gtk::Label,
     empty_hints: gtk::Box,
+    /// Bug #62: per-folder guard for the one empty-listing retry,
+    /// whether the retry's probe access failed, and the access
+    /// error to present instead of "Empty folder" when a folder
+    /// cannot be read at all (an automount whose mount never lands
+    /// must not pose as an empty folder).
+    empty_retry_for: RefCell<Option<PathBuf>>,
+    empty_probe_failed: RefCell<Option<PathBuf>>,
+    listing_error: RefCell<Option<(PathBuf, String)>>,
     filter_box: gtk::Box,
     filter_entry: gtk::Text,
     filter_count: gtk::Label,
@@ -1111,14 +1128,12 @@ fn render_status(state: &Rc<State>) {
         left.push((fmt_mode(info.attribute_uint32("unix::mode")), ""));
     } else if !state.mid.dir.is_loading() {
         left.push(("0 items".to_string(), ""));
-        if let Ok(md) = std::fs::metadata(path_of(&cur_dir)) {
-            if let Ok(t) = md.modified() {
-                if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
-                    left.push((
-                        fmt_when(glib::DateTime::from_unix_utc(d.as_secs() as i64).ok()),
-                        "",
-                    ));
-                }
+        // Bug #62: the folder's modified time comes from the cache
+        // fetch_folder_mtime fills on a worker thread — never a
+        // synchronous stat here (see the folder_mtime field note).
+        if let Some((p, when)) = state.folder_mtime.borrow().as_ref() {
+            if *p == path_of(&cur_dir) {
+                left.push((when.clone(), ""));
             }
         }
     }
@@ -1326,14 +1341,57 @@ fn navigate_to(state: &Rc<State>, file: gio::File, push: bool, land: Option<Stri
     *state.note.borrow_mut() = None;
     // Children of this folder get counted fresh on every visit.
     state.counts.borrow_mut().retain(|p, _| p.parent() != Some(path.as_path()));
+    // Bug #62: a fresh folder gets a fresh empty-listing verdict.
+    *state.empty_retry_for.borrow_mut() = None;
+    *state.empty_probe_failed.borrow_mut() = None;
+    *state.listing_error.borrow_mut() = None;
     state.mid.target.set(0.0);
     state.mid.scroller.vadjustment().set_value(0.0);
     state.mid.dir.set_file(Some(&file));
     state.par.dir.set_file(file.parent().as_ref());
     rebuild_path(state, &path);
     update_free_space(state, &file);
+    fetch_folder_mtime(state, &path);
     queue_sync(state);
     refresh_actions(state);
+}
+
+/// Bug #62: fetch the opened folder's own modified time off the main
+/// thread (see the folder_mtime field note on State). The result is
+/// cached keyed by folder; render_status reads the cache and never
+/// stats synchronously, so opening a folder on a stalled network
+/// share cannot freeze the window.
+fn fetch_folder_mtime(state: &Rc<State>, path: &Path) {
+    let cached = state.folder_mtime.borrow().as_ref().map(|(p, _)| p.clone());
+    if cached.as_deref() == Some(path) {
+        return;
+    }
+    let fetching = state.folder_mtime_fetching.borrow().clone();
+    if fetching.as_deref() == Some(path) {
+        return;
+    }
+    *state.folder_mtime_fetching.borrow_mut() = Some(path.to_path_buf());
+    let p = path.to_path_buf();
+    let job = spawn_own_thread(move || {
+        let md = std::fs::metadata(&p).ok()?;
+        let t = md.modified().ok()?;
+        let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(fmt_when(glib::DateTime::from_unix_utc(d.as_secs() as i64).ok()))
+    });
+    let st = state.clone();
+    let want = path.to_path_buf();
+    glib::spawn_future_local(async move {
+        let got = job.await.ok().flatten();
+        if st.folder_mtime_fetching.borrow().as_ref() == Some(&want) {
+            *st.folder_mtime_fetching.borrow_mut() = None;
+        }
+        if path_of(&st.current.borrow()) == want {
+            if let Some(when) = got {
+                *st.folder_mtime.borrow_mut() = Some((want, when));
+                render_status(&st);
+            }
+        }
+    });
 }
 
 /// Header path: Home is "~", parts in muted text, the last part bold.
@@ -4295,12 +4353,33 @@ fn sync(state: &Rc<State>) {
         state.marks.borrow_mut().retain(|m| present.contains(m));
     }
 
+    maybe_retry_empty_listing(state);
+
     if n > 0 {
         state.mid_stack.set_visible_child_name("list");
     } else if !loading {
         let filtered = state.filter_text.borrow().is_some();
-        state.empty_title.set_text(if filtered { "Nothing matches" } else { "Empty folder" });
-        state.empty_hints.set_visible(!filtered);
+        let lerr = if filtered {
+            None
+        } else {
+            state
+                .listing_error
+                .borrow()
+                .clone()
+                .filter(|(p, _)| *p == path_of(&state.current.borrow()))
+        };
+        if let Some((_, msg)) = lerr {
+            // Bug #62: an unreadable folder says so — it never
+            // poses as an empty one.
+            state.empty_title.set_text("Couldn't open this folder");
+            state.empty_detail.set_text(&msg);
+            state.empty_detail.set_visible(true);
+            state.empty_hints.set_visible(false);
+        } else {
+            state.empty_title.set_text(if filtered { "Nothing matches" } else { "Empty folder" });
+            state.empty_detail.set_visible(false);
+            state.empty_hints.set_visible(!filtered);
+        }
         state.mid_stack.set_visible_child_name("empty");
     }
 
@@ -4310,6 +4389,62 @@ fn sync(state: &Rc<State>) {
     render_status(state);
     update_preview(state);
     refresh_actions(state);
+}
+
+/// Bug #62: a finished listing with zero items is not always an
+/// empty folder. On an automount point (a NAS share that hooks on
+/// first access), the first enumeration can read the bare mount
+/// point before the mount lands and report "empty" for a share
+/// full of files — and if the mount itself fails, "empty" is a
+/// lie twice over. So once per folder visit, an empty finished
+/// listing earns one probe: a real access on a worker thread (on
+/// an automount, the access itself triggers the mount and waits
+/// for it to land or fail — the window never blocks on it), then
+/// one re-listing. If the folder still reads empty afterwards,
+/// the verdict stands — unless access itself failed or the
+/// listing reported an error, which is surfaced as an error
+/// state in the empty pane instead of "Empty folder".
+fn maybe_retry_empty_listing(state: &Rc<State>) {
+    if state.mid.dir.is_loading() || mid_count(state) > 0 {
+        return;
+    }
+    if state.filter_text.borrow().is_some() {
+        return; // an empty FILTER result is not a listing failure
+    }
+    let cur = path_of(&state.current.borrow());
+    let retried = state.empty_retry_for.borrow().as_ref() == Some(&cur);
+    if retried {
+        let msg = if let Some(e) = state.mid.dir.error() {
+            Some(format!("Scurry couldn't read this folder: {}", e.message()))
+        } else if state.empty_probe_failed.borrow().as_ref() == Some(&cur) {
+            Some(
+                "Scurry couldn't access this folder. If it's a network share, its mount may have failed."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let new = msg.map(|m| (cur.clone(), m));
+        if *state.listing_error.borrow() != new {
+            *state.listing_error.borrow_mut() = new;
+        }
+        return;
+    }
+    *state.empty_retry_for.borrow_mut() = Some(cur.clone());
+    let probe = cur.clone();
+    let job = spawn_own_thread(move || std::fs::metadata(&probe).is_ok());
+    let st = state.clone();
+    let file = state.current.borrow().clone();
+    glib::spawn_future_local(async move {
+        let ok = job.await.unwrap_or(false);
+        if !ok {
+            *st.empty_probe_failed.borrow_mut() = Some(cur.clone());
+        }
+        if path_of(&st.current.borrow()) == cur && !st.mid.dir.is_loading() && mid_count(&st) == 0 {
+            st.mid.dir.set_file(Some(&file));
+            queue_sync(&st);
+        }
+    });
 }
 
 /// Count what is inside each folder of the current listing, off the
@@ -4338,7 +4473,16 @@ fn request_counts(state: &Rc<State>) {
     let hidden = state.show_hidden.get();
     let st = state.clone();
     glib::spawn_future_local(async move {
-        let job = gio::spawn_blocking(move || {
+        // Bug #62, same family as #60: this sweep used to run on
+        // gio::spawn_blocking — GIO's shared thread pool, the one
+        // folder listings enumerate through — so on a stalled
+        // network share its read_dir calls clogged the pool behind
+        // the listings. It runs on Scurry's own thread now. (A
+        // streaming variant that delivered each count as it landed
+        // measurably delayed listings under heavy copy load —
+        // TREEVIEW rig scenario E went from ~0.3 s to ~4-6 s — so
+        // delivery stays one batch, as before, just off the pool.)
+        let job = spawn_own_thread(move || {
             let mut out: Vec<(PathBuf, u32)> = Vec::new();
             for p in todo {
                 let n = match std::fs::read_dir(&p) {
@@ -4659,7 +4803,10 @@ fn update_preview(state: &Rc<State>) {
         glib::spawn_future_local(async move {
             let ct = ctype.clone();
             let p = path.clone();
-            let job = gio::spawn_blocking(move || load_preview(&p, &ct, size));
+            // Bug #62: own thread, not GIO's shared pool — a preview
+            // read on a stalled share must not sit in the pool the
+            // folder listings enumerate through.
+            let job = spawn_own_thread(move || load_preview(&p, &ct, size));
             let pv = job.await.unwrap_or(Pv::Nothing);
             if st2.preview_gen.get() != gen {
                 return;
@@ -5625,6 +5772,11 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
     let empty_icon = glyph_area(34, 2.6, "k-dir");
     empty_icon.add_css_class("s3-empty-icon");
     let empty_title = plain("Empty folder", "s3-empty-title");
+    let empty_detail = plain("", "s3-empty-detail");
+    empty_detail.set_visible(false);
+    empty_detail.set_max_width_chars(64);
+    empty_detail.set_wrap(true);
+    empty_detail.set_justify(gtk::Justification::Center);
     let empty_hints = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     empty_hints.add_css_class("s3-empty-hints");
     empty_hints.set_halign(gtk::Align::Center);
@@ -5636,6 +5788,7 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
     }
     empty.append(&empty_icon);
     empty.append(&empty_title);
+    empty.append(&empty_detail);
     empty.append(&empty_hints);
     mid_stack.add_named(&empty, Some("empty"));
 
@@ -5908,6 +6061,8 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
         sync_queued: Cell::new(false),
         hint_mode: Cell::new(255),
         preview_gen: Cell::new(0),
+        folder_mtime: RefCell::new(None),
+        folder_mtime_fetching: RefCell::new(None),
         preview_kind: RefCell::new("none".to_string()),
         preview_foot: RefCell::new(String::new()),
         preview_dir: RefCell::new(None),
@@ -5933,7 +6088,11 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
         st_right,
         mid_stack: mid_stack.clone(),
         empty_title,
+        empty_detail,
         empty_hints,
+        empty_retry_for: RefCell::new(None),
+        empty_probe_failed: RefCell::new(None),
+        listing_error: RefCell::new(None),
         filter_box,
         filter_entry: filter_entry.clone(),
         filter_count,
@@ -6271,6 +6430,7 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
     let kbtest = std::env::var_os("SCURRY_KBTEST").is_some();
     let bigtest = std::env::var_os("SCURRY_KBTEST_BIGSOLO").is_some();
     let tvtest = std::env::var_os("SCURRY_KBTEST_TREEVIEW").is_some();
+    let slowstat = std::env::var_os("SCURRY_KBTEST_SLOWSTAT").is_some();
     let app_clone = app.clone();
     let state_map = state.clone();
     window.connect_map(move |_| {
@@ -6279,7 +6439,9 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
             use std::io::Write;
             let _ = std::io::stdout().flush();
         }
-        if tvtest {
+        if slowstat {
+            run_slowstat_test(state_map.clone(), app_clone.clone());
+        } else if tvtest {
             run_treeview_test(state_map.clone(), app_clone.clone());
         } else if bigtest {
             run_bigtest(state_map.clone(), app_clone.clone());
@@ -6323,6 +6485,48 @@ fn main() -> glib::ExitCode {
     app.connect_activate(move |app| build_ui(app, start_dir.clone()));
     let prog = args.first().cloned().unwrap_or_else(|| "scurry".to_string());
     app.run_with_args(&[prog.as_str()])
+}
+
+/// Bug #62 rig (SCURRY_KBTEST_SLOWSTAT=1): the harness points
+/// SLOWSTAT_PATH at the folder in SCURRY_SLOWSTAT_DIR and preloads a
+/// shim that makes stat() on that folder sleep for seconds — a
+/// stalled NFS server's answer time. Scurry opens the folder while a
+/// 25 ms sampler watches its own main loop: if anything on the open
+/// path stats the folder synchronously on the UI thread, the
+/// sampler's timestamps show a gap as long as the sleep. Writes
+/// SLOWSTAT_MAXGAP_MS / SLOWSTAT=PASS|FAIL to SCURRY_SLOWSTAT_OUT.
+/// PASS bar: max gap under 4 s with a 10 s shim sleep.
+fn run_slowstat_test(state: Rc<State>, app: gtk::Application) {
+    let dir = std::env::var("SCURRY_SLOWSTAT_DIR").unwrap_or_default();
+    let out_path = std::env::var("SCURRY_SLOWSTAT_OUT").unwrap_or_default();
+    let last = Rc::new(std::cell::Cell::new(std::time::Instant::now()));
+    let maxgap = Rc::new(std::cell::Cell::new(0u128));
+    {
+        let last = last.clone();
+        let maxgap = maxgap.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(25), move || {
+            let now = std::time::Instant::now();
+            let gap = now.duration_since(last.get()).as_millis();
+            if gap > maxgap.get() {
+                maxgap.set(gap);
+            }
+            last.set(now);
+            glib::ControlFlow::Continue
+        });
+    }
+    let st = state.clone();
+    glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+        navigate_to(&st, gio::File::for_path(&dir), true, None);
+    });
+    glib::timeout_add_local_once(std::time::Duration::from_millis(17_000), move || {
+        let gap = maxgap.get();
+        let verdict = if gap < 4000 { "PASS" } else { "FAIL" };
+        let _ = std::fs::write(
+            &out_path,
+            format!("SLOWSTAT_MAXGAP_MS={gap}\nSLOWSTAT={verdict}\n"),
+        );
+        app.quit();
+    });
 }
 
 #[cfg(test)]
