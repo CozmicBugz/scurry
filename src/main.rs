@@ -2030,6 +2030,7 @@ impl TreeProgress {
 /// Measured against GIO's per-file copy on the copy-engines bench
 /// (experiments/copy-engines/INVENTION-RESULTS.md): this engine is
 /// why folder copies of many small files run ~1.5x faster.
+#[cfg(unix)]
 fn copy_file_native(src: &Path, dest: &Path, progress: &TreeProgress) -> Result<(), String> {
     use std::os::unix::fs::{FileExt, MetadataExt};
     use std::os::unix::io::AsRawFd;
@@ -2121,6 +2122,73 @@ fn copy_file_native(src: &Path, dest: &Path, progress: &TreeProgress) -> Result<
     body
 }
 
+/// Non-Unix fallback for copy_file_native (the Windows port):
+/// copy_file_range / fchmod / futimens are Unix-only, so the data
+/// moves in a plain chunked read/write loop with the same
+/// contract — progress per chunk, cancellation honoured between
+/// chunks, part-copied destination removed on failure. Mode bits
+/// are applied through std::fs::set_permissions (on Windows that
+/// maps to the read-only flag); the modified time is NOT
+/// preserved on this path (std has no portable setter) — a known
+/// Windows difference, listed in windows/BUILDING.md.
+#[cfg(not(unix))]
+fn copy_file_native(src: &Path, dest: &Path, progress: &TreeProgress) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let mut s = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let meta = s.metadata().map_err(|e| e.to_string())?;
+    let mut d = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let body = (|| -> Result<(), String> {
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut copied: u64 = 0;
+        loop {
+            if progress.cancelled() {
+                return Err("cancelled".to_string());
+            }
+            let n = s.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            d.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            copied += n as u64;
+            progress.file_progress(copied);
+        }
+        let _ = std::fs::set_permissions(dest, meta.permissions());
+        Ok(())
+    })();
+    if body.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    body
+}
+
+/// Create a symlink at `dest` pointing at `target` (the tree copy
+/// replicates links as links, never followed).
+#[cfg(unix)]
+fn make_symlink(target: &Path, dest: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, dest)
+}
+
+#[cfg(windows)]
+fn make_symlink(target: &Path, dest: &Path) -> std::io::Result<()> {
+    // Windows splits the call by the target's kind. Note creating
+    // symlinks on Windows needs a privilege or Developer Mode; a
+    // refusal surfaces as this entry's copy failure, counted like
+    // any other.
+    if target.is_dir() {
+        std::os::windows::fs::symlink_dir(target, dest)
+    } else {
+        std::os::windows::fs::symlink_file(target, dest)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn make_symlink(_target: &Path, _dest: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlinks are not supported on this platform",
+    ))
+}
+
 /// Copy `src` to `dest` (which must not exist), going into folders. Links are
 /// copied as links and never followed, so there are no loops. Keeps going
 /// after a failure and counts it. Runs on a worker thread: std::fs for the
@@ -2170,7 +2238,7 @@ fn copy_tree(top: &Path, src: &Path, dest: &Path, progress: &mut TreeProgress, o
         // 0.4.11, done directly.
         progress.file_start(src);
         match std::fs::read_link(src) {
-            Ok(target) => match std::os::unix::fs::symlink(&target, dest) {
+            Ok(target) => match make_symlink(&target, dest) {
                 Ok(()) => progress.file_done(0),
                 Err(e) => out.fail(top, src, &e.to_string()),
             },
