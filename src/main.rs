@@ -68,7 +68,7 @@ fn elapsed_ms() -> f64 {
 // it), but an item re-read on its own after a create, rename or paste
 // came back with no type and was drawn and sorted as a file.
 const ATTRS: &str = "standard::name,standard::display-name,standard::size,\
-                     standard::type,standard::icon,\
+                     standard::type,\
                      standard::fast-content-type,time::modified,unix::mode";
 
 // ---------------------------------------------------------------- sizes
@@ -5612,7 +5612,18 @@ fn build_ui(app: &gtk::Application, start_dir: PathBuf) {
     // ---- models: keep the window in step with the folder ----
     {
         let st = state.clone();
-        state.mid.model.connect_items_changed(move |_, _, _, _| queue_sync(&st));
+        let first_done = Cell::new(false);
+        state.mid.model.connect_items_changed(move |m, _, _, _| {
+            // The first sync runs inline, not through the idle
+            // queue: the idle callback sits behind first-frame work
+            // and the first files showed up ~100-300 ms later for
+            // no reason. Later changes keep the coalesced idle path.
+            if !first_done.replace(true) && m.n_items() > 0 {
+                sync(&st);
+            } else {
+                queue_sync(&st);
+            }
+        });
     }
     {
         let st = state.clone();
