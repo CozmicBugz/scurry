@@ -1934,11 +1934,116 @@ impl TreeProgress {
     }
 }
 
+/// 0.4.11: copy one regular file with Scurry's own engine instead of
+/// GIO's copy. The data moves with copy_file_range in 8 MiB chunks —
+/// on a copy-on-write filesystem the kernel clones the extents, and
+/// elsewhere it copies in-kernel; when the syscall refuses (EXDEV,
+/// EINVAL, ENOSYS, EOPNOTSUPP, EBADF, EPERM) the engine falls back to
+/// a buffered read/write loop from wherever the copy had reached.
+/// Afterwards the destination gets the source's exact mode (fchmod)
+/// and times (futimens) — the same end state GIO's copy produced.
+/// Progress is reported per chunk and cancellation is honoured
+/// between chunks, as the GIO progress callback did. On any failure
+/// the part-copied destination is removed, as GIO's copy removed it.
+/// Measured against GIO's per-file copy on the copy-engines bench
+/// (experiments/copy-engines/INVENTION-RESULTS.md): this engine is
+/// why folder copies of many small files run ~1.5x faster.
+fn copy_file_native(src: &Path, dest: &Path, progress: &TreeProgress) -> Result<(), String> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    use std::os::unix::io::AsRawFd;
+
+    let s = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let meta = s.metadata().map_err(|e| e.to_string())?;
+    let total = meta.len();
+    let d = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let body = (|| -> Result<(), String> {
+        let mut copied: u64 = 0;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cfr_live = true;
+        while copied < total {
+            if progress.cancelled() {
+                return Err("cancelled".to_string());
+            }
+            if cfr_live {
+                let want = (total - copied).min(8 * 1024 * 1024);
+                let mut off_in = copied as i64;
+                let mut off_out = copied as i64;
+                let n = unsafe {
+                    libc::copy_file_range(
+                        s.as_raw_fd(),
+                        &mut off_in,
+                        d.as_raw_fd(),
+                        &mut off_out,
+                        want as usize,
+                        0,
+                    )
+                };
+                if n < 0 {
+                    let e = std::io::Error::last_os_error();
+                    match e.raw_os_error() {
+                        Some(libc::EXDEV)
+                        | Some(libc::EINVAL)
+                        | Some(libc::ENOSYS)
+                        | Some(libc::EOPNOTSUPP)
+                        | Some(libc::EBADF)
+                        | Some(libc::EPERM) => {
+                            cfr_live = false;
+                            if buf.is_empty() {
+                                buf = vec![0u8; 1024 * 1024];
+                            }
+                            continue;
+                        }
+                        _ => return Err(e.to_string()),
+                    }
+                }
+                if n == 0 {
+                    break; // Source shrank mid-copy; what is there is there.
+                }
+                copied += n as u64;
+            } else {
+                let want = ((total - copied) as usize).min(buf.len());
+                let n = s
+                    .read_at(&mut buf[..want], copied)
+                    .map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                d.write_all_at(&buf[..n], copied)
+                    .map_err(|e| e.to_string())?;
+                copied += n as u64;
+            }
+            progress.file_progress(copied);
+        }
+        let mode = meta.mode() & 0o7777;
+        if unsafe { libc::fchmod(d.as_raw_fd(), mode as libc::mode_t) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let times = [
+            libc::timespec {
+                tv_sec: meta.atime(),
+                tv_nsec: meta.atime_nsec(),
+            },
+            libc::timespec {
+                tv_sec: meta.mtime(),
+                tv_nsec: meta.mtime_nsec(),
+            },
+        ];
+        if unsafe { libc::futimens(d.as_raw_fd(), times.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    })();
+    if body.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    body
+}
+
 /// Copy `src` to `dest` (which must not exist), going into folders. Links are
 /// copied as links and never followed, so there are no loops. Keeps going
 /// after a failure and counts it. Runs on a worker thread: std::fs for the
-/// walk, GIO's copy for each file (keeps mode and modified time, as the
-/// single-file paste does).
+/// walk, the native engine (copy_file_native) for each file — it keeps
+/// mode and modified time, as the single-file paste's GIO copy does.
 fn copy_tree(top: &Path, src: &Path, dest: &Path, progress: &mut TreeProgress, out: &mut TreeResult) {
     if progress.cancelled() {
         out.cancelled = true;
@@ -1977,32 +2082,31 @@ fn copy_tree(top: &Path, src: &Path, dest: &Path, progress: &mut TreeProgress, o
             gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
             Some(&progress.cancellable()),
         );
-    } else if ft.is_file() || ft.is_symlink() {
-        // 0.4.7: GIO reports this file's bytes as they land, so the
-        // strip moves during a big file, not only between files.
+    } else if ft.is_symlink() {
+        // A link is copied as a link: same target, never followed —
+        // what GIO's copy with NOFOLLOW_SYMLINKS did here before
+        // 0.4.11, done directly.
         progress.file_start(src);
-        let size = if ft.is_file() {
-            std::fs::symlink_metadata(src).map(|m| m.len()).unwrap_or(0)
-        } else {
-            0
-        };
-        let canc = progress.cancellable();
-        let shared: &TreeProgress = progress;
-        let mut cb = move |cur: i64, _total: i64| {
-            shared.file_progress(cur.max(0) as u64);
-        };
-        match gio::File::for_path(src).copy(
-            &gio::File::for_path(dest),
-            gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
-            Some(&canc),
-            Some(&mut cb),
-        ) {
+        match std::fs::read_link(src) {
+            Ok(target) => match std::os::unix::fs::symlink(&target, dest) {
+                Ok(()) => progress.file_done(0),
+                Err(e) => out.fail(top, src, &e.to_string()),
+            },
+            Err(e) => out.fail(top, src, &e.to_string()),
+        }
+    } else if ft.is_file() {
+        // 0.4.7: the engine reports this file's bytes as they land,
+        // so the strip moves during a big file, not only between
+        // files. 0.4.11: the engine is Scurry's own (copy_file_native).
+        progress.file_start(src);
+        let size = std::fs::symlink_metadata(src).map(|m| m.len()).unwrap_or(0);
+        match copy_file_native(src, dest, progress) {
             Ok(()) => progress.file_done(size),
-            Err(e) => {
+            Err(msg) => {
                 if progress.cancelled() {
                     out.cancelled = true;
                 } else {
-                    out.fail(top, src, e.message());
+                    out.fail(top, src, &msg);
                 }
             }
         }

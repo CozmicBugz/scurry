@@ -490,11 +490,12 @@ dependencies = [
 
 [[package]]
 name = "scurry"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "gdk4",
  "gio",
  "gtk4",
+ "libc",
 ]
 
 [[package]]

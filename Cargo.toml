@@ -1,6 +1,6 @@
 [package]
 name = "scurry"
-version = "0.4.10"
+version = "0.4.11"
 edition = "2021"
 description = "Scurry — a small, keyboard-first file manager. Rust + GTK4."
 license = "GPL-3.0-or-later"
@@ -12,6 +12,9 @@ gtk4 = { version = "0.10", features = ["v4_12"] }
 # Feature unification switches these on for gtk4's own copies too:
 # gio v2_72 for File::move_async, gdk v4_8 for gdk::FileList.
 gio = { version = "0.21", features = ["v2_72"] }
+# Direct dep since 0.4.11: copy_tree's native per-file engine calls
+# copy_file_range / fchmod / futimens itself.
+libc = "0.2"
 gdk4 = { version = "0.10", features = ["v4_8"] }
 
 [profile.release]
